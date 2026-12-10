@@ -75,6 +75,24 @@ var migrations = []migration{
 			`CREATE INDEX idx_outbox_next_retry ON outbox(next_retry_at)`,
 		},
 	},
+	{
+		Version: 2,
+		Name:    "messages_wire_id",
+		Up: []string{
+			// msg_id is the 16-byte wire identifier used for end-to-end
+			// deduplication and DELIVERY_ACK correlation. It is distinct
+			// from the local row id used by outbox.
+			`ALTER TABLE messages ADD COLUMN msg_id BLOB`,
+			// is_from_me distinguishes messages sealed by this node from
+			// messages received from the peer (both are sender-attributed
+			// in sender_peer_id).
+			`ALTER TABLE messages ADD COLUMN is_from_me INTEGER NOT NULL DEFAULT 0`,
+			// Idempotent processing of inbound messages and ACK lookup by
+			// wire id. NULLs (legacy rows) are distinct in SQLite, so the
+			// unique index only constrains real wire ids.
+			`CREATE UNIQUE INDEX idx_messages_msg_id ON messages(msg_id)`,
+		},
+	},
 }
 
 // Migrate applies all pending migrations in order, each inside its own

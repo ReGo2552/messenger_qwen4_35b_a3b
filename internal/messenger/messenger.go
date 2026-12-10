@@ -1,0 +1,410 @@
+// Package messenger implements the E2EE messaging layer on top of the
+// Double Ratchet: envelope construction, conversation resolution, atomic
+// send/receive with the ratchet state and skipped keys in one SQLite
+// transaction, the offline outbox with DELIVERY_ACK correlation, and
+// idempotent deduplication by wire message id.
+//
+// Every state-changing operation runs inside a single BEGIN IMMEDIATE
+// transaction, so a crash or restart can never leave the ratchet state, the
+// skipped_keys table and the messages/outbox tables inconsistent. Network
+// writes never happen inside a transaction; they are best-effort attempts
+// after the commit, and anything unacknowledged stays in the outbox for the
+// next connection.
+package messenger
+
+import (
+	"context"
+	"crypto/rand"
+	"database/sql"
+	"errors"
+	"fmt"
+
+	"p2pchat/internal/contacts"
+	"p2pchat/internal/identity"
+	"p2pchat/internal/ratchet"
+)
+
+// MaxBodySize bounds the plaintext of one message so that the sealed
+// envelope always fits the transport's maximum application payload.
+const MaxBodySize = 60000
+
+var (
+	// ErrNotInitializedForPeer reports that this node has not received any
+	// message from the peer yet, so no ratchet sending chain exists. The
+	// peer must send first; their message bootstraps the session.
+	ErrNotInitializedForPeer = errors.New("messenger: no ratchet session yet; the peer must send you a message first")
+
+	// ErrBodyTooLarge reports an oversized message body.
+	ErrBodyTooLarge = errors.New("messenger: message body too large")
+)
+
+// Sender delivers a sealed envelope to a peer over a live session. The
+// node implements it with its session registry; CLI processes run without
+// a sender and rely on the node's outbox flush for delivery.
+type Sender interface {
+	Send(peerID string, envelope []byte) error
+}
+
+// Messenger is the E2EE messaging engine of one node.
+type Messenger struct {
+	db     *sql.DB
+	id     *identity.Identity
+	sender Sender // may be nil (outbox-only mode, e.g. the CLI)
+	logger func(format string, args ...any)
+}
+
+// New prepares a Messenger. sender may be nil; logger defaults to a no-op.
+func New(db *sql.DB, id *identity.Identity, sender Sender, logger func(string, ...any)) (*Messenger, error) {
+	if db == nil {
+		return nil, errors.New("messenger: database is required")
+	}
+	if id == nil {
+		return nil, errors.New("messenger: identity is required")
+	}
+	if logger == nil {
+		logger = func(string, ...any) {}
+	}
+	return &Messenger{db: db, id: id, sender: sender, logger: logger}, nil
+}
+
+// SetSender configures the Sender used for immediate delivery and outbox
+// flushes; nil disables immediate delivery (outbox-only mode, e.g. the CLI,
+// whose node partner delivers from the shared database). The node calls it
+// during construction to wire itself in as the sender.
+func (m *Messenger) SetSender(s Sender) { m.sender = s }
+
+// DB exposes the underlying database (used by tests and the CLI history
+// command).
+func (m *Messenger) DB() *sql.DB { return m.db }
+
+// Send seals body for peerID and stores it as a pending message plus an
+// outbox entry in one transaction, advancing the sending ratchet chain. It
+// then attempts immediate delivery over a live session; if that fails the
+// message simply stays pending until the next flush. The 16-byte wire
+// message id is returned.
+func (m *Messenger) Send(ctx context.Context, peerID, body string) ([]byte, error) {
+	if len(body) == 0 {
+		return nil, errors.New("messenger: empty message body")
+	}
+	if len(body) > MaxBodySize {
+		return nil, fmt.Errorf("%w: %d bytes (max %d)", ErrBodyTooLarge, len(body), MaxBodySize)
+	}
+	contact, err := contacts.GetByPeerID(ctx, m.db, peerID)
+	if err != nil {
+		return nil, err
+	}
+
+	msgID := make([]byte, msgIDSize)
+	if _, err := rand.Read(msgID); err != nil {
+		return nil, fmt.Errorf("messenger: generate message id: %w", err)
+	}
+
+	tx, err := m.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, fmt.Errorf("messenger: begin: %w", err)
+	}
+	defer tx.Rollback() //nolint:errcheck // no-op after Commit
+
+	convID, err := m.resolveConversation(ctx, tx, contact.PeerID)
+	if err != nil {
+		return nil, err
+	}
+	state, err := m.loadState(ctx, tx, convID, contact.X25519Pub)
+	if err != nil {
+		return nil, err
+	}
+
+	hdr, payload, err := state.Seal(envelopeContext(TypeMessage, msgID), []byte(body))
+	if err != nil {
+		if errors.Is(err, ratchet.ErrNotInitialized) {
+			return nil, fmt.Errorf("%w (peer %s)", ErrNotInitializedForPeer, contact.PeerID)
+		}
+		return nil, fmt.Errorf("messenger: seal: %w", err)
+	}
+	envelope := BuildEnvelope(TypeMessage, msgID, hdr, payload)
+
+	if err := m.insertOutgoing(ctx, tx, convID, contact.PeerID, body, msgID, envelope); err != nil {
+		return nil, err
+	}
+	if err := m.saveState(ctx, tx, convID, state); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("messenger: commit send: %w", err)
+	}
+
+	// Best-effort immediate delivery; failures are retried from the outbox.
+	if m.sender != nil {
+		if err := m.sender.Send(contact.PeerID, envelope); err != nil {
+			m.logger("immediate delivery to %s failed (stays pending): %v", contact.PeerID, err)
+		}
+	}
+	return msgID, nil
+}
+
+// HandleEnvelope processes one envelope received from peerID: it decrypts
+// and stores chat messages (idempotently, by wire msg id) and correlates
+// DELIVERY_ACKs with outbox entries. Inbound chat messages are answered
+// with a DELIVERY_ACK sealed under the same ratchet session.
+func (m *Messenger) HandleEnvelope(ctx context.Context, peerID string, envelope []byte) error {
+	env, err := ParseEnvelope(envelope)
+	if err != nil {
+		return err
+	}
+	switch env.Type {
+	case TypeMessage:
+		return m.handleMessage(ctx, peerID, env)
+	case TypeDeliveryAck:
+		return m.handleDeliveryAck(ctx, env.MsgID)
+	default:
+		return fmt.Errorf("messenger: unknown envelope type %d", env.Type)
+	}
+}
+
+// handleMessage decrypts and stores an inbound chat message, then answers
+// with a DELIVERY_ACK — all inside one transaction. Duplicate deliveries
+// (the peer re-sent because our ACK was lost) are deduplicated by wire msg
+// id: the message is not stored and the receiving chain is not consumed
+// again, but the ACK is re-sealed and re-sent so the peer can stop retrying.
+func (m *Messenger) handleMessage(ctx context.Context, peerID string, env Envelope) error {
+	contact, err := contacts.GetByPeerID(ctx, m.db, peerID)
+	if err != nil {
+		return err
+	}
+
+	tx, err := m.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("messenger: begin: %w", err)
+	}
+	defer tx.Rollback() //nolint:errcheck // no-op after Commit
+
+	convID, err := m.resolveConversation(ctx, tx, contact.PeerID)
+	if err != nil {
+		return err
+	}
+	state, err := m.loadState(ctx, tx, convID, contact.X25519Pub)
+	if err != nil {
+		return err
+	}
+
+	// Idempotent deduplication by wire msg id.
+	var existing int
+	if err := tx.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM messages WHERE msg_id = ?`, env.MsgID).Scan(&existing); err != nil {
+		return fmt.Errorf("messenger: dedup check: %w", err)
+	}
+
+	var ackEnv []byte
+	if existing > 0 {
+		// Duplicate: only re-seal the ACK on the current sending chain.
+		ackEnv, err = m.sealACK(state, env.MsgID)
+		if err != nil {
+			return err
+		}
+		if err := m.saveState(ctx, tx, convID, state); err != nil {
+			return err
+		}
+		if err := tx.Commit(); err != nil {
+			return fmt.Errorf("messenger: commit dedup ack: %w", err)
+		}
+		return m.dispatchACK(ctx, contact.PeerID, ackEnv)
+	}
+
+	sk := &txSkippedKeys{tx: tx, convID: convID}
+	plaintext, err := state.Open(m.id.X25519Private(), env.Header, env.context(), env.Payload, sk)
+	if err != nil {
+		return fmt.Errorf("messenger: open from %s: %w", peerID, err)
+	}
+
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO messages (conversation_id, sender_peer_id, body, status, msg_id, is_from_me)
+		 VALUES (?, ?, ?, 'received', ?, 0)`,
+		convID, contact.PeerID, string(plaintext), env.MsgID); err != nil {
+		return fmt.Errorf("messenger: store inbound message: %w", err)
+	}
+	// The ACK rides the same state object: Open advanced the receiving
+	// chains (possibly via a ratchet step), Seal now advances the sending
+	// chains, and one saveState persists the whole updated state.
+	ackEnv, err = m.sealACK(state, env.MsgID)
+	if err != nil {
+		return err
+	}
+	if err := m.saveState(ctx, tx, convID, state); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("messenger: commit receive: %w", err)
+	}
+
+	m.logger("received message from %s (%d bytes)", peerID, len(plaintext))
+	return m.dispatchACK(ctx, contact.PeerID, ackEnv)
+}
+
+// handleDeliveryAck correlates an ACK with the outbox: the acknowledged
+// message is marked delivered and removed from the outbox. Unknown (already
+// processed) ACKs are ignored, which makes delivery idempotent.
+func (m *Messenger) handleDeliveryAck(ctx context.Context, wireMsgID []byte) error {
+	tx, err := m.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("messenger: begin: %w", err)
+	}
+	defer tx.Rollback() //nolint:errcheck // no-op after Commit
+
+	var rowID int64
+	err = tx.QueryRowContext(ctx,
+		`SELECT o.msg_id FROM outbox o JOIN messages m ON m.id = o.msg_id WHERE m.msg_id = ?`,
+		wireMsgID).Scan(&rowID)
+	if errors.Is(err, sql.ErrNoRows) {
+		// Already delivered (or never ours): ACKs are idempotent.
+		if err := tx.Commit(); err != nil {
+			return fmt.Errorf("messenger: commit ack no-op: %w", err)
+		}
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("messenger: ack lookup: %w", err)
+	}
+
+	if _, err := tx.ExecContext(ctx, `DELETE FROM outbox WHERE msg_id = ?`, rowID); err != nil {
+		return fmt.Errorf("messenger: remove outbox entry: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE messages SET status = 'delivered' WHERE id = ?`, rowID); err != nil {
+		return fmt.Errorf("messenger: mark delivered: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("messenger: commit ack: %w", err)
+	}
+	m.logger("message %x confirmed delivered", wireMsgID)
+	return nil
+}
+
+// Flush resends every outbox entry destined for peerID, oldest first, over
+// the configured Sender. It stops at the first failure; the remaining
+// entries stay pending for the next flush.
+func (m *Messenger) Flush(ctx context.Context, peerID string) error {
+	if m.sender == nil {
+		return nil
+	}
+	rows, err := m.db.QueryContext(ctx,
+		`SELECT o.envelope_bytes FROM outbox o
+		 WHERE o.target_peer_id = ? ORDER BY o.msg_id`, peerID)
+	if err != nil {
+		return fmt.Errorf("messenger: outbox scan: %w", err)
+	}
+	var envelopes [][]byte
+	for rows.Next() {
+		var env []byte
+		if err := rows.Scan(&env); err != nil {
+			rows.Close()
+			return fmt.Errorf("messenger: outbox scan: %w", err)
+		}
+		envelopes = append(envelopes, env)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return fmt.Errorf("messenger: outbox scan: %w", err)
+	}
+	rows.Close()
+
+	for _, env := range envelopes {
+		if err := m.sender.Send(peerID, env); err != nil {
+			// Record the failed attempt; the entry stays in the outbox.
+			if _, uerr := m.db.ExecContext(ctx,
+				`UPDATE outbox SET attempts = attempts + 1 WHERE envelope_bytes = ?`, env); uerr != nil {
+				m.logger("outbox attempt counter update failed: %v", uerr)
+			}
+			return fmt.Errorf("messenger: flush to %s: %w", peerID, err)
+		}
+	}
+	if len(envelopes) > 0 {
+		m.logger("flushed %d outbox envelopes to %s", len(envelopes), peerID)
+	}
+	return nil
+}
+
+// PendingOutbox counts the outbox entries for peerID.
+func (m *Messenger) PendingOutbox(ctx context.Context, peerID string) (int, error) {
+	var n int
+	err := m.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM outbox WHERE target_peer_id = ?`, peerID).Scan(&n)
+	if err != nil {
+		return 0, fmt.Errorf("messenger: outbox count: %w", err)
+	}
+	return n, nil
+}
+
+// Message is one row of the conversation history.
+type Message struct {
+	Body      string
+	Status    string
+	FromMe    bool
+	CreatedAt string
+}
+
+// History returns the conversation with peerID ordered by arrival.
+func (m *Messenger) History(ctx context.Context, peerID string) ([]Message, error) {
+	convID, err := m.findConversation(ctx, peerID)
+	if err != nil {
+		return nil, err
+	}
+	if convID == 0 {
+		return nil, nil
+	}
+	rows, err := m.db.QueryContext(ctx,
+		`SELECT body, status, is_from_me, created_at FROM messages
+		 WHERE conversation_id = ? ORDER BY id`, convID)
+	if err != nil {
+		return nil, fmt.Errorf("messenger: history: %w", err)
+	}
+	defer rows.Close()
+
+	var out []Message
+	for rows.Next() {
+		var (
+			msg    Message
+			fromMe int
+		)
+		if err := rows.Scan(&msg.Body, &msg.Status, &fromMe, &msg.CreatedAt); err != nil {
+			return nil, fmt.Errorf("messenger: history scan: %w", err)
+		}
+		msg.FromMe = fromMe != 0
+		out = append(out, msg)
+	}
+	return out, rows.Err()
+}
+
+// sealACK seals a DELIVERY_ACK for the given wire message id on the state's
+// current sending chain, advancing it. A nil envelope means no ACK could be
+// sealed (no sending chain yet), which the callers treat as "skip the ACK".
+func (m *Messenger) sealACK(state *ratchet.State, ackedWireID []byte) ([]byte, error) {
+	hdr, payload, err := state.Seal(envelopeContext(TypeDeliveryAck, ackedWireID), nil)
+	if err != nil {
+		if errors.Is(err, ratchet.ErrNotInitialized) {
+			m.logger("ack not sealed: sending chain not initialized yet")
+			return nil, nil
+		}
+		return nil, fmt.Errorf("messenger: seal ack: %w", err)
+	}
+	return BuildEnvelope(TypeDeliveryAck, ackedWireID, hdr, payload), nil
+}
+
+// dispatchACK sends a sealed ACK over the live session. ACK loss is not
+// fatal: the peer re-sends the message and the dedup path re-seals the ACK.
+func (m *Messenger) dispatchACK(ctx context.Context, peerID string, envelope []byte) error {
+	if envelope == nil || m.sender == nil {
+		return nil
+	}
+	if err := m.sender.Send(peerID, envelope); err != nil {
+		m.logger("delivery ACK to %s failed (peer will retry): %v", peerID, err)
+	}
+	return nil
+}
+
+// envelopeContext builds the caller context bound into the AEAD associated
+// data: envelope version, type and the wire message id.
+func envelopeContext(typ uint8, msgID []byte) []byte {
+	ctx := make([]byte, 0, envelopeHeaderSize)
+	ctx = append(ctx, EnvelopeVersion, typ)
+	return append(ctx, msgID...)
+}

@@ -7,6 +7,8 @@
 //	p2pchat export-invite  --addr H:P  [--data-dir DIR]
 //	p2pchat add-contact  [--alias A]   [--data-dir DIR] <invite>
 //	p2pchat contacts                   [--data-dir DIR]
+//	p2pchat send          <peer> <text...> [--data-dir DIR]
+//	p2pchat history      <peer>        [--data-dir DIR]
 //	p2pchat node         --listen H:P  [--data-dir DIR]
 package main
 
@@ -18,6 +20,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 
 	"p2pchat/internal/cli"
@@ -56,6 +59,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	case "add-contact":
 		fs.StringVar(&alias, "alias", "", "local alias for the contact")
 	case "contacts":
+	case "send":
+	case "history":
 	case "node":
 		fs.StringVar(&listen, "listen", "", "address to listen on (host:port)")
 	case "help", "-h", "--help":
@@ -90,6 +95,16 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		return cli.AddContact(opts, fs.Arg(0), alias)
 	case "contacts":
 		return cli.ListContacts(opts)
+	case "send":
+		if fs.NArg() < 2 {
+			return errors.New("usage: p2pchat send [--data-dir DIR] <peer> <message text>")
+		}
+		return cli.Send(opts, fs.Arg(0), strings.Join(fs.Args()[1:], " "))
+	case "history":
+		if fs.NArg() != 1 {
+			return errors.New("usage: p2pchat history [--data-dir DIR] <peer>")
+		}
+		return cli.History(opts, fs.Arg(0))
 	case "node":
 		return cli.RunNode(ctx, opts, listen)
 	}
@@ -123,6 +138,8 @@ Commands:
   export-invite               print the invite string for sharing with a contact
   add-contact <invite>        import a contact from an invite string
   contacts                    list local contacts
+  send <peer> <text...>       encrypt and queue a message for a peer (peer = PeerID or alias)
+  history <peer>              show the conversation with a peer (peer = PeerID or alias)
   node                        run the P2P node (listener, presence, auto-reconnect)
 
 Flags:
@@ -130,5 +147,8 @@ Flags:
   --addr HOST:PORT    node address (required by export-invite)
   --listen HOST:PORT  listen address (required by node)
   --alias NAME        local alias (optional, for add-contact)
+
+Flags must come before positional arguments, e.g.:
+  p2pchat send --data-dir ./alice bob "hello"
 `)
 }

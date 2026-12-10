@@ -13,6 +13,7 @@ import (
 	"p2pchat/internal/contacts"
 	"p2pchat/internal/identity"
 	"p2pchat/internal/invite"
+	"p2pchat/internal/messenger"
 	"p2pchat/internal/store"
 	"p2pchat/internal/transport"
 
@@ -71,11 +72,17 @@ func newTestDB(t *testing.T) *sql.DB {
 	return db
 }
 
-func testNodeConfig(id *identity.Identity, db *sql.DB, listenAddr string, logs *logCapture) Config {
+func testNodeConfig(t *testing.T, id *identity.Identity, db *sql.DB, listenAddr string, logs *logCapture) Config {
+	t.Helper()
+	msg, err := messenger.New(db, id, nil, logs.logf)
+	if err != nil {
+		t.Fatalf("messenger.New: %v", err)
+	}
 	return Config{
 		Identity:          id,
 		DB:                db,
 		ListenAddr:        listenAddr,
+		Messenger:         msg,
 		DialTimeout:       2 * time.Second,
 		HandshakeTimeout:  2 * time.Second,
 		KeepaliveInterval: 200 * time.Millisecond,
@@ -138,7 +145,7 @@ func TestPresenceOnlineOfflineReconnect(t *testing.T) {
 	logsA := &logCapture{}
 	logsB := &logCapture{}
 
-	nodeA, err := New(testNodeConfig(idA, dbA, "127.0.0.1:0", logsA))
+	nodeA, err := New(testNodeConfig(t, idA, dbA, "127.0.0.1:0", logsA))
 	if err != nil {
 		t.Fatalf("New A: %v", err)
 	}
@@ -147,7 +154,7 @@ func TestPresenceOnlineOfflineReconnect(t *testing.T) {
 	}
 	defer nodeA.Stop()
 
-	nodeB, err := New(testNodeConfig(idB, dbB, "127.0.0.1:0", logsB))
+	nodeB, err := New(testNodeConfig(t, idB, dbB, "127.0.0.1:0", logsB))
 	if err != nil {
 		t.Fatalf("New B: %v", err)
 	}
@@ -177,7 +184,7 @@ func TestPresenceOnlineOfflineReconnect(t *testing.T) {
 	waitFor(t, 10*time.Second, "A sees B offline", func() bool { return !nodeA.IsOnline(idB.PeerID()) })
 
 	// Restart B on the same address: A must reconnect automatically.
-	nodeB2, err := New(testNodeConfig(idB, dbB, addrB, logsB))
+	nodeB2, err := New(testNodeConfig(t, idB, dbB, addrB, logsB))
 	if err != nil {
 		t.Fatalf("New B2: %v", err)
 	}
@@ -209,7 +216,7 @@ func TestMITMKeySubstitutionRejected(t *testing.T) {
 	logsBob := &logCapture{}
 
 	// Bob runs a node on a fixed loopback address.
-	nodeBob, err := New(testNodeConfig(idBob, dbBob, "127.0.0.1:0", logsBob))
+	nodeBob, err := New(testNodeConfig(t, idBob, dbBob, "127.0.0.1:0", logsBob))
 	if err != nil {
 		t.Fatalf("New Bob: %v", err)
 	}
@@ -236,7 +243,7 @@ func TestMITMKeySubstitutionRejected(t *testing.T) {
 		t.Fatalf("insert tampered contact: %v", err)
 	}
 
-	nodeVictim, err := New(testNodeConfig(idVictim, dbVictim, "127.0.0.1:0", logsVictim))
+	nodeVictim, err := New(testNodeConfig(t, idVictim, dbVictim, "127.0.0.1:0", logsVictim))
 	if err != nil {
 		t.Fatalf("New victim: %v", err)
 	}
@@ -263,7 +270,7 @@ func TestInboundFromUnknownPeerRejected(t *testing.T) {
 	dbLocal := newTestDB(t)
 	logs := &logCapture{}
 
-	nodeLocal, err := New(testNodeConfig(idLocal, dbLocal, "127.0.0.1:0", logs))
+	nodeLocal, err := New(testNodeConfig(t, idLocal, dbLocal, "127.0.0.1:0", logs))
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}

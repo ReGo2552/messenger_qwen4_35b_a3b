@@ -21,6 +21,7 @@ import (
 
 	"p2pchat/internal/contacts"
 	"p2pchat/internal/identity"
+	"p2pchat/internal/messenger"
 	"p2pchat/internal/transport"
 )
 
@@ -30,12 +31,17 @@ type Config struct {
 	DB         *sql.DB
 	ListenAddr string
 
+	// Messenger processes inbound envelopes and provides the session-based
+	// Sender used for immediate delivery and outbox flushes. Required.
+	Messenger *messenger.Messenger
+
 	DialTimeout       time.Duration // default 10s
 	HandshakeTimeout  time.Duration // default 10s
 	KeepaliveInterval time.Duration // default 30s
 	InitialBackoff    time.Duration // default 1s
 	MaxBackoff        time.Duration // default 30s
 	RescanInterval    time.Duration // default 5s
+	FlushInterval     time.Duration // default 5s
 
 	// Logger receives human-readable node events. Defaults to a no-op.
 	Logger func(format string, args ...any)
@@ -63,6 +69,9 @@ func (c *Config) withDefaults() {
 	}
 	if c.RescanInterval <= 0 {
 		c.RescanInterval = 5 * time.Second
+	}
+	if c.FlushInterval <= 0 {
+		c.FlushInterval = 5 * time.Second
 	}
 	if c.Logger == nil {
 		c.Logger = func(string, ...any) {}
@@ -94,17 +103,24 @@ func New(cfg Config) (*Node, error) {
 	if cfg.DB == nil {
 		return nil, errors.New("node: database is required")
 	}
+	if cfg.Messenger == nil {
+		return nil, errors.New("node: messenger is required")
+	}
 	if cfg.ListenAddr == "" {
 		return nil, errors.New("node: listen address is required")
 	}
 	cfg.withDefaults()
-	return &Node{
+	n := &Node{
 		cfg:                cfg,
 		liveSessions:       map[string]int{},
 		online:             map[string]bool{},
 		sessions:           map[string][]*transport.Session{},
 		supervisorsStarted: map[string]bool{},
-	}, nil
+	}
+	// The node is the messenger's sender: immediate delivery and outbox
+	// flushes go through the node's live sessions.
+	cfg.Messenger.SetSender(n)
+	return n, nil
 }
 
 // Start opens the TCP listener and launches the accept loop, the contact
@@ -129,6 +145,9 @@ func (n *Node) Start() error {
 
 	n.wg.Add(1)
 	go n.rescanLoop(ctx)
+
+	n.wg.Add(1)
+	go n.flushLoop(ctx)
 
 	n.cfg.Logger("node listening on %s (PeerID %s)", ln.Addr().String(), n.cfg.Identity.PeerID())
 	return nil
@@ -375,8 +394,8 @@ func (n *Node) supervise(ctx context.Context, c contacts.Contact) {
 }
 
 // runSession pumps the session: it reads application payloads until the
-// session dies, while a keepalive ticker pings the peer. Payload semantics
-// (message envelopes) are added in stage 3; here payloads are logged.
+// session dies, while a keepalive ticker pings the peer. Payloads are E2EE
+// envelopes handled by the messenger (decryption, dedup, storage, ACKs).
 func (n *Node) runSession(sess *transport.Session) {
 	peerID := sess.PeerID()
 	done := make(chan struct{})
@@ -402,11 +421,51 @@ func (n *Node) runSession(sess *transport.Session) {
 		if err != nil {
 			break
 		}
-		n.cfg.Logger("received %d encrypted bytes from %s (%s)",
-			len(payload), peerID, n.aliasOf(peerID))
+		if err := n.cfg.Messenger.HandleEnvelope(context.Background(), peerID, payload); err != nil {
+			n.cfg.Logger("envelope from %s (%s) rejected: %v", peerID, n.aliasOf(peerID), err)
+		}
 	}
 	close(done)
 	sess.Close()
+}
+
+// flushLoop periodically resends outbox entries to peers that are currently
+// online. Session-start flushes cover the offline→online transition; this
+// loop covers messages queued while a session was already up (e.g. sent by
+// the CLI through the same database).
+func (n *Node) flushLoop(ctx context.Context) {
+	defer n.wg.Done()
+	t := time.NewTicker(n.cfg.FlushInterval)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			for _, peerID := range n.OnlinePeers() {
+				if err := n.cfg.Messenger.Flush(ctx, peerID); err != nil {
+					n.cfg.Logger("periodic flush to %s failed: %v", peerID, err)
+				}
+			}
+		}
+	}
+}
+
+// Send implements messenger.Sender: it delivers a sealed envelope over a
+// live session to the given peer. It fails with a plain error when no
+// session exists; the messenger treats that as "stays pending".
+func (n *Node) Send(peerID string, envelope []byte) error {
+	n.mu.Lock()
+	list := n.sessions[peerID]
+	var sess *transport.Session
+	if len(list) > 0 {
+		sess = list[len(list)-1]
+	}
+	n.mu.Unlock()
+	if sess == nil || sess.IsClosed() {
+		return fmt.Errorf("node: no live session for peer %s", peerID)
+	}
+	return sess.Send(envelope)
 }
 
 // sessionStarted registers a live session and flips presence to online when
@@ -429,6 +488,25 @@ func (n *Node) sessionStarted(sess *transport.Session) {
 			n.cfg.PresenceChanged(peerID, true)
 		}
 	}
+
+	// Deliver anything waiting in the outbox for this peer as soon as a
+	// session exists. The flush is asynchronous so a slow or broken link
+	// cannot block session registration or the receive loop.
+	n.mu.Lock()
+	stopped := n.stopped
+	if !stopped {
+		n.wg.Add(1)
+	}
+	n.mu.Unlock()
+	if stopped {
+		return
+	}
+	go func() {
+		defer n.wg.Done()
+		if err := n.cfg.Messenger.Flush(context.Background(), peerID); err != nil {
+			n.cfg.Logger("outbox flush to %s failed: %v", peerID, err)
+		}
+	}()
 }
 
 // sessionEnded unregisters a live session and flips presence to offline when

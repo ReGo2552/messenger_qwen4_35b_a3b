@@ -1,19 +1,22 @@
 // Package cli implements the p2pchat commands: init, whoami, export-invite,
-// add-contact, contacts and node.
+// add-contact, contacts, send, history and node.
 package cli
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"io"
 	"os"
+	"strings"
 
 	"p2pchat/internal/config"
 	"p2pchat/internal/contacts"
 	"p2pchat/internal/identity"
 	"p2pchat/internal/invite"
 	"p2pchat/internal/keystore"
+	"p2pchat/internal/messenger"
 	"p2pchat/internal/node"
 	"p2pchat/internal/prompt"
 	"p2pchat/internal/store"
@@ -215,6 +218,133 @@ func ListContacts(opts Options) error {
 	return nil
 }
 
+// Send encrypts and queues a message for the peer (exact PeerID or alias).
+// The CLI runs without a live session: the message is sealed immediately
+// (advancing the ratchet) and stored as pending; a running node delivers it
+// from the outbox on its next connection or flush cycle.
+func Send(opts Options, peer, text string) error {
+	cfg, err := opts.config()
+	if err != nil {
+		return err
+	}
+	if err := requireInitialized(cfg); err != nil {
+		return err
+	}
+	if strings.TrimSpace(text) == "" {
+		return errors.New("message text is required")
+	}
+	id, err := loadIdentity(opts, cfg)
+	if err != nil {
+		return err
+	}
+
+	db, err := store.Open(cfg.DBPath())
+	if err != nil {
+		return fmt.Errorf("open database: %w", err)
+	}
+	defer db.Close()
+
+	ctx := context.Background()
+	peerID, err := resolvePeer(ctx, db, peer)
+	if err != nil {
+		return err
+	}
+	msg, err := messenger.New(db, id, nil, nil)
+	if err != nil {
+		return err
+	}
+	msgID, err := msg.Send(ctx, peerID, text)
+	if err != nil {
+		if errors.Is(err, messenger.ErrNotInitializedForPeer) {
+			return fmt.Errorf("%w\nKeep the node running and ask the peer to message you first; "+
+				"their message establishes the ratchet session.", err)
+		}
+		return err
+	}
+	fmt.Fprintf(opts.Stdout, "Message queued (pending, will be delivered by the node).\nMsgID: %x\nPeerID: %s\n", msgID, peerID)
+	return nil
+}
+
+// History prints the encrypted-at-rest conversation with the peer (exact
+// PeerID or alias), oldest first, with delivery status.
+func History(opts Options, peer string) error {
+	cfg, err := opts.config()
+	if err != nil {
+		return err
+	}
+	if err := requireInitialized(cfg); err != nil {
+		return err
+	}
+	id, err := loadIdentity(opts, cfg)
+	if err != nil {
+		return err
+	}
+
+	db, err := store.Open(cfg.DBPath())
+	if err != nil {
+		return fmt.Errorf("open database: %w", err)
+	}
+	defer db.Close()
+
+	ctx := context.Background()
+	peerID, err := resolvePeer(ctx, db, peer)
+	if err != nil {
+		return err
+	}
+	msg, err := messenger.New(db, id, nil, nil)
+	if err != nil {
+		return err
+	}
+	msgs, err := msg.History(ctx, peerID)
+	if err != nil {
+		return err
+	}
+	if len(msgs) == 0 {
+		fmt.Fprintf(opts.Stdout, "No messages with %s yet.\n", peerID)
+		return nil
+	}
+	for _, m := range msgs {
+		dir := "<="
+		if m.FromMe {
+			dir = "=>"
+		}
+		fmt.Fprintf(opts.Stdout, "[%s] %s %s (%s)\n    %s\n", m.CreatedAt, dir, m.Status, peerID, m.Body)
+	}
+	return nil
+}
+
+// resolvePeer maps a user-supplied peer reference to a PeerID: an exact
+// PeerID match wins; otherwise a unique alias match is accepted.
+func resolvePeer(ctx context.Context, db *sql.DB, ref string) (string, error) {
+	if ref == "" {
+		return "", errors.New("peer is required (PeerID or alias)")
+	}
+	if _, err := contacts.GetByPeerID(ctx, db, ref); err == nil {
+		return ref, nil
+	} else if !errors.Is(err, contacts.ErrNotFound) {
+		return "", err
+	}
+	list, err := contacts.List(ctx, db)
+	if err != nil {
+		return "", err
+	}
+	var match string
+	count := 0
+	for _, c := range list {
+		if c.Alias == ref {
+			match, count = c.PeerID, count+1
+		}
+	}
+	switch count {
+	case 1:
+		return match, nil
+	case 0:
+		return "", fmt.Errorf("%w: %s (add it with: p2pchat add-contact)", contacts.ErrNotFound, ref)
+	default:
+		return "", fmt.Errorf("alias %q matches %d contacts; use the PeerID instead", ref, count)
+	}
+}
+
 // RunNode starts the P2P node (TCP listener, presence tracking, automatic
 // reconnects) and blocks until ctx is cancelled. It unlocks the vault with
 // the node's master password.
@@ -237,13 +367,19 @@ func RunNode(ctx context.Context, opts Options, listenAddr string) error {
 	}
 	defer db.Close()
 
+	logf := func(format string, args ...any) {
+		fmt.Fprintf(opts.Stdout, format+"\n", args...)
+	}
+	msg, err := messenger.New(db, id, nil, logf)
+	if err != nil {
+		return err
+	}
 	n, err := node.New(node.Config{
 		Identity:   id,
 		DB:         db,
 		ListenAddr: listenAddr,
-		Logger: func(format string, args ...any) {
-			fmt.Fprintf(opts.Stdout, format+"\n", args...)
-		},
+		Messenger:  msg,
+		Logger:     logf,
 	})
 	if err != nil {
 		return err

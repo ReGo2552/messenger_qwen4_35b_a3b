@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	_ "modernc.org/sqlite"
 )
@@ -21,15 +22,24 @@ const (
 
 // Open opens (creating if needed) the SQLite database at path, applies the
 // mandatory PRAGMAs and runs all pending migrations.
+//
+// Transactions are started with BEGIN IMMEDIATE (driver DSN parameter
+// _txlock=immediate): with more than one process touching the database (the
+// node daemon and the CLI), write transactions serialize at BEGIN instead of
+// at the first write statement, which removes the read-then-write race
+// windows (e.g. two processes creating the same conversation).
 func Open(path string) (*sql.DB, error) {
 	if path == "" {
 		return nil, fmt.Errorf("empty database path")
+	}
+	if strings.Contains(path, "?") {
+		return nil, fmt.Errorf("database path must not contain '?': %s", path)
 	}
 	if err := os.MkdirAll(filepath.Dir(path), dirMode); err != nil {
 		return nil, fmt.Errorf("create data dir: %w", err)
 	}
 
-	db, err := sql.Open("sqlite", path)
+	db, err := sql.Open("sqlite", path+"?_txlock=immediate")
 	if err != nil {
 		return nil, fmt.Errorf("open database: %w", err)
 	}
