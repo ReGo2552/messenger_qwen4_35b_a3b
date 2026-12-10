@@ -2,6 +2,7 @@ package ratchet
 
 import (
 	"bytes"
+	"fmt"
 )
 
 // Open decrypts a message sealed by the peer and advances the receiving
@@ -62,7 +63,7 @@ func (s *State) Open(myStaticPriv []byte, hdr Header, ctx, payload []byte, sk Sk
 	// advance the real state.
 	work := *s
 	var saves skipSaves
-	if err := work.ratchetStep(myStaticPriv, hdr.RatchetPub, &saves); err != nil {
+	if err := work.ratchetStep(myStaticPriv, hdr, &saves); err != nil {
 		return nil, err
 	}
 	pt, err := work.openOnCurrentChain(hdr, ctx, payload, &saves)
@@ -112,7 +113,7 @@ func (s *State) openOnCurrentChain(hdr Header, ctx, payload []byte, saves *skipS
 }
 
 // ratchetStep performs the two HKDF-SHA256 root KDF operations of the Double
-// Ratchet against a new remote ratchet public key:
+// Ratchet against the new remote ratchet public key in hdr:
 //
 //  1. (rootKey, receiving chain) = KDF(rootKey, DH(local, remote))
 //  2. rotate the local ephemeral key pair, then
@@ -120,27 +121,46 @@ func (s *State) openOnCurrentChain(hdr Header, ctx, payload []byte, saves *skipS
 //
 // Before the receiving chain is replaced, the keys of the chain being left
 // are collected into saves so that messages of the old chain still in flight
-// can be opened later. The first ratchet of the responder is special: the
-// peer bootstrapped its sending chain against our static public key, so the
-// mirroring DH uses our static private key (signalled by the empty ratchet
-// private key).
-func (s *State) ratchetStep(myStaticPriv, remotePub []byte, saves *skipSaves) error {
+// can be opened later. The sender's header tells us exactly how many old
+// chain keys can still arrive (PN, the previous chain length): we store the
+// keys of the message numbers recvNumber..PN-1 and nothing more — no
+// speculative MaxSkip window. The first ratchet of the responder is special:
+// the peer bootstrapped its sending chain against our static public key, so
+// the mirroring DH uses our static private key (signalled by the empty
+// ratchet private key).
+func (s *State) ratchetStep(myStaticPriv []byte, hdr Header, saves *skipSaves) error {
+	remotePub := hdr.RatchetPub
 	if len(remotePub) != KeySize {
 		return ErrBadPublicKey
 	}
 
-	// Preserve the keys of the receiving chain we are leaving behind.
+	// Preserve the keys of the receiving chain we are leaving behind. The
+	// chain we leave is exactly the sender's previous chain, so PN bounds
+	// the number of keys that may still arrive for it.
 	if s.recvChainKey != nil {
+		pn := hdr.PrevChainLen
+		if pn < s.recvNumber {
+			return fmt.Errorf("%w: previous chain length %d below receiving number %d",
+				ErrBadHeader, pn, s.recvNumber)
+		}
+		if pn-s.recvNumber > MaxSkip {
+			return ErrMaxSkipExceeded
+		}
 		ck := s.recvChainKey
-		for i := uint32(0); i < MaxSkip; i++ {
+		for i := s.recvNumber; i < pn; i++ {
 			mk, next, err := messageKey(ck)
 			if err != nil {
 				return err
 			}
-			saves.add(s.remoteRatchet, s.recvNumber+i, mk)
+			saves.add(s.remoteRatchet, i, mk)
 			ck = next
 		}
 	}
+
+	// Remember the length of the sending chain we are about to replace: it
+	// becomes the PN stamped into the headers of our next chain (before
+	// sendNumber resets to zero further below).
+	s.prevChainLen = s.sendNumber
 
 	// DH for the new receiving chain.
 	var (

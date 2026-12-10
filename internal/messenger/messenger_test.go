@@ -1,6 +1,7 @@
 package messenger
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"path/filepath"
@@ -591,5 +592,226 @@ func TestRestartMidConversation(t *testing.T) {
 		if gotInit[i] != wantResp[i] {
 			t.Errorf("initiator history[%d] = %q, want %q", i, gotInit[i], wantResp[i])
 		}
+	}
+}
+
+// ratchetStateBlobs returns the serialized ratchet state rows of a database
+// (one row per conversation), used to prove that an operation left the
+// ratchet state untouched.
+func ratchetStateBlobs(t *testing.T, db *sql.DB) [][]byte {
+	t.Helper()
+	rows, err := db.QueryContext(context.Background(),
+		`SELECT state FROM ratchet_states ORDER BY conversation_id`)
+	if err != nil {
+		t.Fatalf("query ratchet_states: %v", err)
+	}
+	defer rows.Close()
+	var out [][]byte
+	for rows.Next() {
+		var blob []byte
+		if err := rows.Scan(&blob); err != nil {
+			t.Fatalf("scan ratchet_states: %v", err)
+		}
+		out = append(out, append([]byte(nil), blob...))
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("ratchet_states rows: %v", err)
+	}
+	return out
+}
+
+func sameBlobs(a, b [][]byte) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if !bytes.Equal(a[i], b[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func countRows(t *testing.T, db *sql.DB, table string) int {
+	t.Helper()
+	var n int
+	if err := db.QueryRowContext(context.Background(), `SELECT COUNT(*) FROM `+table).Scan(&n); err != nil {
+		t.Fatalf("count %s: %v", table, err)
+	}
+	return n
+}
+
+// TestDeliveryAckLeavesNoSkippedKeyPollution is the regression test for the
+// skipped-key pollution that accompanied the unauthenticated-ACK defect:
+// every ratchet step used to store a speculative MaxSkip window of old chain
+// keys. In an m0/r0/m1 exchange with ACKs, two of those steps run with an
+// established receiving chain (the responder opening m1 on its new chain,
+// the initiator opening the ACK on its new chain) — where the old code
+// stored 1000 rows each — while PN bounds them to zero. The exchange must
+// leave both skipped-key stores empty and still mark the messages delivered.
+func TestDeliveryAckLeavesNoSkippedKeyPollution(t *testing.T) {
+	ctx, idA, idB, dbA, dbB, _, _, mA, mB, net := setup(t)
+	e := split(t, idA, idB, mA, mB, net)
+
+	// m0: initiator -> responder. The responder ratchets and seals ACK0.
+	if _, err := e.initM.Send(ctx, e.respID, "m0"); err != nil {
+		t.Fatalf("send m0: %v", err)
+	}
+	deliverAll(t, ctx, net, e.initQueue, e.initID, e.respM)
+
+	// r0: responder -> initiator, queued after ACK0. The initiator opens
+	// ACK0 first (its first ratchet step) and then r0.
+	if _, err := e.respM.Send(ctx, e.initID, "r0"); err != nil {
+		t.Fatalf("send r0: %v", err)
+	}
+	deliverAll(t, ctx, net, e.respQueue, e.respID, e.initM)
+
+	// m1: initiator -> responder on the initiator's NEW chain (the ratchet
+	// triggered by ACK0). The responder ratchets with an established
+	// receiving chain — the old code stored 1000 skipped keys here.
+	if _, err := e.initM.Send(ctx, e.respID, "m1"); err != nil {
+		t.Fatalf("send m1: %v", err)
+	}
+	deliverAll(t, ctx, net, e.initQueue, e.initID, e.respM)
+
+	// ACK1 (sealed on the responder's new chain) reaches the initiator,
+	// which ratchets with an established receiving chain — another 1000
+	// skipped keys under the old code.
+	deliverAll(t, ctx, net, e.respQueue, e.respID, e.initM)
+
+	// Both sent messages are delivered and the outbox is drained (the
+	// initiator's history also holds the received r0).
+	st := statuses(t, e.initM, e.respID)
+	wantSt := []string{"delivered", "received", "delivered"}
+	if len(st) != 3 || st[0] != wantSt[0] || st[1] != wantSt[1] || st[2] != wantSt[2] {
+		t.Errorf("initiator statuses = %v, want %v", st, wantSt)
+	}
+	if pending, err := e.initM.PendingOutbox(ctx, e.respID); err != nil || pending != 0 {
+		t.Errorf("outbox = %d (err %v), want 0", pending, err)
+	}
+
+	// No speculative skipped keys anywhere.
+	if n := countRows(t, dbA, "skipped_keys"); n != 0 {
+		t.Errorf("A skipped_keys = %d, want 0", n)
+	}
+	if n := countRows(t, dbB, "skipped_keys"); n != 0 {
+		t.Errorf("B skipped_keys = %d, want 0", n)
+	}
+
+	// Histories are intact on both sides.
+	want := []string{"m0", "r0", "m1"}
+	if got := historyBodies(t, e.respM, e.initID); len(got) != 3 || got[0] != want[0] || got[1] != want[1] || got[2] != want[2] {
+		t.Errorf("responder history = %v, want %v", got, want)
+	}
+	if got := historyBodies(t, e.initM, e.respID); len(got) != 3 || got[0] != want[0] || got[1] != want[1] || got[2] != want[2] {
+		t.Errorf("initiator history = %v, want %v", got, want)
+	}
+}
+
+// TestForgedDeliveryAckRejected is the security half of the ACK defect
+// regression: the wire msg id of an ACK travels in the clear, so an attacker
+// who learns it knows the correlation key. The old handleDeliveryAck
+// accepted any envelope with a matching plaintext id — a forged ACK flipped
+// the message to delivered without any cryptography. The ACK must now be
+// opened under the ratchet session: a forged envelope fails authentication
+// and leaves the status and the outbox untouched.
+func TestForgedDeliveryAckRejected(t *testing.T) {
+	ctx, idA, idB, _, _, _, _, mA, mB, net := setup(t)
+	e := split(t, idA, idB, mA, mB, net)
+
+	wire0, err := e.initM.Send(ctx, e.respID, "forge target")
+	if err != nil {
+		t.Fatalf("send: %v", err)
+	}
+	// The real envelope stays undelivered: the message must stay pending.
+
+	// The attacker forges an ACK for the known wire id.
+	forged := BuildEnvelope(TypeDeliveryAck, wire0,
+		ratchet.Header{RatchetPub: bytes.Repeat([]byte{0xAB}, ratchet.KeySize)},
+		bytes.Repeat([]byte{0xCD}, 48))
+	if err := e.initM.HandleEnvelope(ctx, e.respID, forged); err == nil {
+		t.Errorf("forged ACK must be rejected")
+	}
+
+	st := statuses(t, e.initM, e.respID)
+	if len(st) != 1 || st[0] != "pending" {
+		t.Errorf("status after forged ACK = %v, want [pending]", st)
+	}
+	if pending, err := e.initM.PendingOutbox(ctx, e.respID); err != nil || pending != 1 {
+		t.Errorf("outbox after forged ACK = %d (err %v), want 1", pending, err)
+	}
+}
+
+// TestTypingSignalDoesNotBurnRatchet is the regression test for the typing
+// defect: SendTyping used to seal the indicator under the ratchet session
+// and persist the advanced state, so every typing burst consumed a message
+// key and wrote to the database, and the received signal ran a full Open
+// (and possibly a ratchet step). Typing is ephemeral: repeated SendTyping
+// calls must leave both ratchet states byte-identical, create no skipped
+// keys and no message rows, and delivering the signals must not open
+// anything either.
+func TestTypingSignalDoesNotBurnRatchet(t *testing.T) {
+	ctx, idA, idB, dbA, dbB, _, _, mA, mB, net := setup(t)
+	e := split(t, idA, idB, mA, mB, net)
+
+	// Establish a conversation so the responder has a sending chain — the
+	// exact state the old code sealed typing on.
+	if _, err := e.initM.Send(ctx, e.respID, "hello"); err != nil {
+		t.Fatalf("send: %v", err)
+	}
+	deliverAll(t, ctx, net, e.initQueue, e.initID, e.respM)
+	// Drop the pending ACK: it is irrelevant here and must not mix with
+	// the typing envelopes below.
+	net.take(e.respQueue)
+
+	beforeA := ratchetStateBlobs(t, dbA)
+	beforeB := ratchetStateBlobs(t, dbB)
+
+	// Five typing bursts from the responder.
+	for i := 0; i < 5; i++ {
+		if err := e.respM.SendTyping(ctx, e.initID); err != nil {
+			t.Fatalf("SendTyping %d: %v", i, err)
+		}
+	}
+
+	// No ratchet state moved and nothing was stored on either side.
+	if !sameBlobs(beforeA, ratchetStateBlobs(t, dbA)) {
+		t.Errorf("A ratchet state changed after SendTyping")
+	}
+	if !sameBlobs(beforeB, ratchetStateBlobs(t, dbB)) {
+		t.Errorf("B ratchet state changed after SendTyping")
+	}
+	if n := countRows(t, dbA, "skipped_keys"); n != 0 {
+		t.Errorf("A skipped_keys = %d, want 0", n)
+	}
+	if n := countRows(t, dbB, "skipped_keys"); n != 0 {
+		t.Errorf("B skipped_keys = %d, want 0", n)
+	}
+	if n := countRows(t, dbA, "messages"); n != 1 {
+		t.Errorf("A messages = %d, want 1", n)
+	}
+	if n := countRows(t, dbB, "messages"); n != 1 {
+		t.Errorf("B messages = %d, want 1", n)
+	}
+
+	// The wire carries exactly five typing envelopes; delivering them must
+	// not open anything on the initiator either.
+	typing := net.take(e.respQueue)
+	if len(typing) != 5 {
+		t.Fatalf("typing envelopes = %d, want 5", len(typing))
+	}
+	for i, env := range typing {
+		if err := e.initM.HandleEnvelope(ctx, e.respID, env); err != nil {
+			t.Fatalf("deliver typing %d: %v", i, err)
+		}
+	}
+	if !sameBlobs(beforeA, ratchetStateBlobs(t, dbA)) {
+		t.Errorf("A ratchet state changed after receiving typing")
+	}
+	if n := countRows(t, dbA, "skipped_keys"); n != 0 {
+		t.Errorf("A skipped_keys after receiving typing = %d, want 0", n)
+	}
+	if n := countRows(t, dbA, "messages"); n != 1 {
+		t.Errorf("A messages after receiving typing = %d, want 1", n)
 	}
 }

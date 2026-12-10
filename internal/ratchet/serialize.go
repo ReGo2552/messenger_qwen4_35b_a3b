@@ -2,15 +2,17 @@ package ratchet
 
 import "fmt"
 
-// stateVersion is the format version of the serialized state.
-const stateVersion = 0x01
+// stateVersion is the format version of the serialized state. Version 0x02
+// added the prevChainLen field (the PN of the last replaced sending chain);
+// states serialized by 0x01 are rejected on load.
+const stateVersion = 0x02
 
 // MarshalState serializes the ratchet state for the ratchet_states table.
 //
 // Layout (all integers big endian):
 //
 //	version u8 | role u8 |
-//	myStaticPub 32 | theirStaticPub 32 | rootKey 32 |
+//	myStaticPub 32 | theirStaticPub 32 | rootKey 32 | prevChainLen u32 |
 //	hasSend u8 [sendChainKey 32 | sendNumber u32] |
 //	hasRecv u8 [recvChainKey 32 | recvNumber u32] |
 //	hasRatchet u8 [ratchetPublic 32 | ratchetPrivate 32] |
@@ -19,7 +21,7 @@ const stateVersion = 0x01
 // The static X25519 private key is not part of the serialization; it stays
 // in the encrypted vault and is passed to Open by the caller.
 func MarshalState(s *State) []byte {
-	n := 1 + 1 + 3*KeySize + 1 + 1 + 1 + 1 + 2*KeySize + KeySize
+	n := 1 + 1 + 3*KeySize + 4 + 1 + 1 + 1 + 1 + 2*KeySize + KeySize
 	if s.sendChainKey != nil {
 		n += KeySize + 4
 	}
@@ -35,6 +37,7 @@ func MarshalState(s *State) []byte {
 	out = append(out, s.myStaticPub...)
 	out = append(out, s.theirStaticPub...)
 	out = append(out, s.rootKey...)
+	out = appendU32(out, s.prevChainLen)
 
 	if s.sendChainKey != nil {
 		out = append(out, 1)
@@ -95,12 +98,17 @@ func UnmarshalState(b []byte) (*State, error) {
 	if err != nil {
 		return nil, err
 	}
+	prevChainLen, err := r.u32()
+	if err != nil {
+		return nil, err
+	}
 
 	s := &State{
 		role:           Role(roleByte),
 		myStaticPub:    myStaticPub,
 		theirStaticPub: theirStaticPub,
 		rootKey:        rootKey,
+		prevChainLen:   prevChainLen,
 	}
 
 	hasSend, err := r.u8()

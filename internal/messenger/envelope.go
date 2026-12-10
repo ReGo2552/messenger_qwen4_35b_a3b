@@ -10,14 +10,17 @@ import (
 // session:
 //
 //	version u8 (0x01) | type u8 | msg_id 16 bytes |
-//	ratchet header 37 bytes | nonce 24 bytes || ciphertext+tag
+//	ratchet header 41 bytes | nonce 24 bytes || ciphertext+tag
 //
 // The version byte is 0x01 (not 0x00) so envelopes never collide with the
 // transport's control-frame prefix. msg_id travels in the clear: it is the
 // deduplication and DELIVERY_ACK correlation key. The ratchet header and the
 // payload are authenticated by the Double Ratchet AEAD, whose associated
 // data binds the envelope context (version, type and msg_id), the header and
-// both parties' static public keys.
+// both parties' static public keys. The single exception is TypeTyping: it
+// is an ephemeral signal relayed over the authenticated Noise session
+// without ratchet sealing (see SendTyping), so its header is all zeroes and
+// its payload a one-byte placeholder.
 type Envelope struct {
 	Type    uint8
 	MsgID   []byte // 16-byte wire identifier
@@ -36,9 +39,11 @@ const (
 	// wire id of the message being acknowledged.
 	TypeDeliveryAck uint8 = 0x02
 
-	// TypeTyping marks an ephemeral typing indicator. The payload is empty
-	// and the MsgID is a fresh random value: the signal is neither
-	// correlated nor deduplicated nor persisted.
+	// TypeTyping marks an ephemeral typing indicator. It is not sealed
+	// under the ratchet session (see SendTyping): the header is all
+	// zeroes, the payload a one-byte placeholder (the envelope format
+	// requires a non-empty payload) and the MsgID a fresh random value.
+	// The signal is neither correlated nor deduplicated nor persisted.
 	TypeTyping uint8 = 0x03
 
 	// TypeReadReceipt marks a read receipt; its MsgID is the wire id of
@@ -54,8 +59,9 @@ const msgIDSize = 16
 const envelopeHeaderSize = 2 + msgIDSize
 
 // headerWireSize is the serialized size of a ratchet header: 1 version byte
-// + 32-byte ratchet public key + 4-byte message number.
-const headerWireSize = 1 + ratchet.KeySize + 4
+// + 32-byte ratchet public key + 4-byte message number + 4-byte previous
+// chain length.
+const headerWireSize = ratchet.HeaderSize
 
 // ParseEnvelope deserializes a wire envelope, validating its structure.
 func ParseEnvelope(b []byte) (Envelope, error) {
@@ -94,7 +100,7 @@ func (e Envelope) context() []byte {
 
 // BuildEnvelope assembles the wire bytes of an envelope from its parts.
 func BuildEnvelope(typ uint8, msgID []byte, hdr ratchet.Header, payload []byte) []byte {
-	out := make([]byte, 0, envelopeHeaderSize+37+len(payload))
+	out := make([]byte, 0, envelopeHeaderSize+headerWireSize+len(payload))
 	out = append(out, EnvelopeVersion, typ)
 	out = append(out, msgID...)
 	out = append(out, hdr.Marshal()...)

@@ -1,9 +1,11 @@
 // Package messenger implements the E2EE messaging layer on top of the
 // Double Ratchet: envelope construction, conversation resolution, atomic
 // send/receive with the ratchet state and skipped keys in one SQLite
-// transaction, the offline outbox with DELIVERY_ACK correlation, idempotent
-// deduplication by wire message id, and ephemeral typing/read signals
-// sealed under the same ratchet session.
+// transaction, the offline outbox with DELIVERY_ACK correlation (ACKs are
+// authenticated under the ratchet session), idempotent deduplication by
+// wire message id, and ephemeral signals: typing indicators are relayed
+// over the authenticated Noise session without burning ratchet keys, read
+// receipts are sealed under the ratchet session.
 //
 // Every state-changing operation runs inside a single BEGIN IMMEDIATE
 // transaction, so a crash or restart can never leave the ratchet state, the
@@ -183,7 +185,7 @@ func (m *Messenger) HandleEnvelope(ctx context.Context, peerID string, envelope 
 	case TypeMessage:
 		return m.handleMessage(ctx, peerID, env)
 	case TypeDeliveryAck:
-		return m.handleDeliveryAck(ctx, env.MsgID)
+		return m.handleDeliveryAck(ctx, peerID, env)
 	case TypeTyping:
 		return m.handleTyping(ctx, peerID, env)
 	case TypeReadReceipt:
@@ -194,11 +196,19 @@ func (m *Messenger) HandleEnvelope(ctx context.Context, peerID string, envelope 
 }
 
 // SendTyping delivers an ephemeral typing indicator to peerID over the live
-// session. The signal is sealed under the current ratchet state (so only a
-// peer holding the chain keys can produce it), never persisted and never
-// queued: when there is no sending chain yet (the peer has not sent us
-// anything) or no live session, the indicator is simply not sent.
+// session. The signal is NOT sealed under the ratchet session and never
+// touches the database: typing is ephemeral, and burning a ratchet message
+// key for a signal that may be lost would advance the chains for nothing.
+// The Noise_XX session already authenticates the peer, so the envelope needs
+// no ratchet authentication of its own (zero header, one placeholder byte of
+// payload). When there is no live session — CLI mode, or the peer is offline
+// — the indicator is simply not sent; nothing is queued.
 func (m *Messenger) SendTyping(ctx context.Context, peerID string) error {
+	if m.sender == nil {
+		// No live session to deliver over (e.g. the CLI); the signal is
+		// best-effort and is dropped.
+		return nil
+	}
 	contact, err := contacts.GetByPeerID(ctx, m.db, peerID)
 	if err != nil {
 		return err
@@ -207,38 +217,15 @@ func (m *Messenger) SendTyping(ctx context.Context, peerID string) error {
 	if _, err := rand.Read(msgID); err != nil {
 		return fmt.Errorf("messenger: generate signal id: %w", err)
 	}
-
-	tx, err := m.db.BeginTx(ctx, nil)
-	if err != nil {
-		return fmt.Errorf("messenger: begin: %w", err)
-	}
-	defer tx.Rollback() //nolint:errcheck // no-op after Commit
-
-	convID, err := m.resolveConversation(ctx, tx, contact.PeerID)
-	if err != nil {
-		return err
-	}
-	state, err := m.loadState(ctx, tx, convID, contact.X25519Pub)
-	if err != nil {
-		return err
-	}
-	hdr, payload, err := state.Seal(envelopeContext(TypeTyping, msgID), nil)
-	if err != nil {
-		if errors.Is(err, ratchet.ErrNotInitialized) {
-			// No sending chain yet; the peer must send us a message first.
-			return nil
-		}
-		return fmt.Errorf("messenger: seal typing: %w", err)
-	}
-	if err := m.saveState(ctx, tx, convID, state); err != nil {
-		return err
-	}
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("messenger: commit typing: %w", err)
-	}
-	m.dispatchSignal(contact.PeerID, BuildEnvelope(TypeTyping, msgID, hdr, payload))
+	m.dispatchSignal(contact.PeerID,
+		BuildEnvelope(TypeTyping, msgID, ratchet.Header{}, typingPlaceholderPayload))
 	return nil
 }
+
+// typingPlaceholderPayload is the one-byte payload of an unsealed typing
+// envelope: the envelope format requires a non-empty payload, and the byte
+// itself carries no meaning (the receiver never opens the envelope).
+var typingPlaceholderPayload = []byte{0x01}
 
 // SendReadReceipt tells peerID that the local user has read their messages
 // up to and including the peer's latest inbound message. The receipt carries
@@ -307,38 +294,14 @@ func (m *Messenger) dispatchSignal(peerID string, envelope []byte) {
 	}
 }
 
-// handleTyping authenticates an ephemeral typing indicator. Nothing is
-// stored: the envelope is opened under the ratchet session (so only a peer
-// holding the chain keys can produce one) and forwarded to the observer.
+// handleTyping forwards an ephemeral typing indicator to the observer. The
+// signal is not sealed under the ratchet session (see SendTyping): the
+// Noise_XX session authenticated the sender, so there is nothing to open —
+// no ratchet key is consumed and no database write happens. Only known
+// contacts are reported.
 func (m *Messenger) handleTyping(ctx context.Context, peerID string, env Envelope) error {
-	contact, err := contacts.GetByPeerID(ctx, m.db, peerID)
-	if err != nil {
+	if _, err := contacts.GetByPeerID(ctx, m.db, peerID); err != nil {
 		return err
-	}
-	tx, err := m.db.BeginTx(ctx, nil)
-	if err != nil {
-		return fmt.Errorf("messenger: begin: %w", err)
-	}
-	defer tx.Rollback() //nolint:errcheck // no-op after Commit
-
-	convID, err := m.resolveConversation(ctx, tx, contact.PeerID)
-	if err != nil {
-		return err
-	}
-	state, err := m.loadState(ctx, tx, convID, contact.X25519Pub)
-	if err != nil {
-		return err
-	}
-	sk := &txSkippedKeys{tx: tx, convID: convID}
-	if _, err := state.Open(m.id.X25519Private(), env.Header, env.context(), env.Payload, sk); err != nil {
-		return fmt.Errorf("messenger: open typing from %s: %w", peerID, err)
-	}
-	// A ratchet step may have run during Open; persist the advanced state.
-	if err := m.saveState(ctx, tx, convID, state); err != nil {
-		return err
-	}
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("messenger: commit typing: %w", err)
 	}
 	if m.observer != nil {
 		m.observer.OnTyping(peerID)
@@ -491,23 +454,53 @@ func (m *Messenger) handleMessage(ctx context.Context, peerID string, env Envelo
 	return m.dispatchACK(ctx, contact.PeerID, ackEnv)
 }
 
-// handleDeliveryAck correlates an ACK with the outbox: the acknowledged
-// message is marked delivered and removed from the outbox. Unknown (already
-// processed) ACKs are ignored, which makes delivery idempotent.
-func (m *Messenger) handleDeliveryAck(ctx context.Context, wireMsgID []byte) error {
+// handleDeliveryAck authenticates a DELIVERY_ACK under the ratchet session
+// and correlates it with the outbox: the acknowledged message is marked
+// delivered, removed from the outbox and the advanced ratchet state is
+// persisted — all inside one transaction. The ACK is sealed by the peer on
+// its sending chain and opened here exactly like a chat message, so a forged
+// or tampered ACK (anyone who learns the wire msg_id, which travels in the
+// clear) fails AEAD authentication and is rejected without altering any
+// state. Unknown (already processed) ACKs are ignored, which makes delivery
+// idempotent.
+func (m *Messenger) handleDeliveryAck(ctx context.Context, peerID string, env Envelope) error {
+	contact, err := contacts.GetByPeerID(ctx, m.db, peerID)
+	if err != nil {
+		return err
+	}
+
 	tx, err := m.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("messenger: begin: %w", err)
 	}
 	defer tx.Rollback() //nolint:errcheck // no-op after Commit
 
+	convID, err := m.resolveConversation(ctx, tx, contact.PeerID)
+	if err != nil {
+		return err
+	}
+	state, err := m.loadState(ctx, tx, convID, contact.X25519Pub)
+	if err != nil {
+		return err
+	}
+	sk := &txSkippedKeys{tx: tx, convID: convID}
+	if _, err := state.Open(m.id.X25519Private(), env.Header, env.context(), env.Payload, sk); err != nil {
+		return fmt.Errorf("messenger: open ack from %s: %w", peerID, err)
+	}
+	// The ACK advanced the receiving chains (possibly via a ratchet step);
+	// persist the state together with the outbox changes below.
+	if err := m.saveState(ctx, tx, convID, state); err != nil {
+		return err
+	}
+
 	var rowID int64
 	var targetPeer string
 	err = tx.QueryRowContext(ctx,
 		`SELECT o.msg_id, o.target_peer_id FROM outbox o JOIN messages m ON m.id = o.msg_id WHERE m.msg_id = ?`,
-		wireMsgID).Scan(&rowID, &targetPeer)
+		env.MsgID).Scan(&rowID, &targetPeer)
 	if errors.Is(err, sql.ErrNoRows) {
-		// Already delivered (or never ours): ACKs are idempotent.
+		// Already delivered (or never ours): ACKs are idempotent. The
+		// advanced state is still committed above.
 		if err := tx.Commit(); err != nil {
 			return fmt.Errorf("messenger: commit ack no-op: %w", err)
 		}
@@ -530,9 +523,9 @@ func (m *Messenger) handleDeliveryAck(ctx context.Context, wireMsgID []byte) err
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("messenger: commit ack: %w", err)
 	}
-	m.logger("message %x confirmed delivered", wireMsgID)
+	m.logger("message %x confirmed delivered", env.MsgID)
 	if m.observer != nil {
-		m.observer.OnMessageDelivered(targetPeer, wireMsgID)
+		m.observer.OnMessageDelivered(targetPeer, env.MsgID)
 	}
 	return nil
 }

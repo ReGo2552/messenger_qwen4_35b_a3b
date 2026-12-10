@@ -27,8 +27,9 @@ func (s *State) Seal(ctx, plaintext []byte) (hdr Header, payload []byte, err err
 		return Header{}, nil, err
 	}
 	hdr = Header{
-		RatchetPub: s.ratchetPublic,
-		MsgNum:     s.sendNumber,
+		RatchetPub:   s.ratchetPublic,
+		MsgNum:       s.sendNumber,
+		PrevChainLen: s.prevChainLen,
 	}
 	payload, err = aeadSeal(mk, s.associatedData(ctx, hdr), plaintext)
 	if err != nil {

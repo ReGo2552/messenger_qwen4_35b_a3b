@@ -324,6 +324,81 @@ func TestSerializationRoundTripMidConversation(t *testing.T) {
 	}
 }
 
+// TestPrevChainLenBoundsSkippedKeys is the regression test for the PN
+// defect: ratchetStep used to store a speculative MaxSkip-wide window of
+// keys of the old receiving chain at every DH ratchet step, bloating the
+// skipped-key store with ~1000 rows per step even though only a handful of
+// keys could ever arrive late. The header's PrevChainLen (PN) tells the
+// receiver exactly how many old chain messages are still possible, and
+// ratchetStep must store exactly those keys — no more, no less.
+func TestPrevChainLenBoundsSkippedKeys(t *testing.T) {
+	privA, pubA, privB, pubB := newPair(t)
+	a := mustNew(t, privA, pubA, pubB)
+	b := mustNew(t, privB, pubB, pubA)
+	skA := NewInMemorySkippedKeys()
+	skB := NewInMemorySkippedKeys()
+
+	// Bootstrap: A -> B.
+	h, p := seal(t, a, "m0")
+	open(t, b, privB, h, p, skB)
+
+	// Ten strict alternations: every side receives the peer's message before
+	// the next ratchet, so PN always equals the receiver's recvNumber and no
+	// key may ever be skipped.
+	for i := 0; i < 10; i++ {
+		msg := "b" + string(rune('0'+i))
+		hb, pb := seal(t, b, msg)
+		if got := open(t, a, privA, hb, pb, skA); got != msg {
+			t.Fatalf("round %d: A got %q, want %q", i, got, msg)
+		}
+		msg = "a" + string(rune('0'+i))
+		ha, pa := seal(t, a, msg)
+		if got := open(t, b, privB, ha, pa, skB); got != msg {
+			t.Fatalf("round %d: B got %q, want %q", i, got, msg)
+		}
+	}
+	if skA.Len() != 0 || skB.Len() != 0 {
+		t.Errorf("strict alternation skipped keys: A=%d B=%d, want 0 and 0", skA.Len(), skB.Len())
+	}
+
+	// A genuine gap: A sends two messages and B receives only the first;
+	// gap2 is still in flight when B ratchets below.
+	hGap1, pGap1 := seal(t, a, "gap1")
+	hGap2, pGap2 := seal(t, a, "gap2")
+	if got := open(t, b, privB, hGap1, pGap1, skB); got != "gap1" {
+		t.Fatalf("B got %q, want gap1", got)
+	}
+
+	// B replies; A receives the reply and ratchets. A has no in-flight
+	// message on its old chain, so nothing may be stored.
+	hb, pb := seal(t, b, "breply")
+	if got := open(t, a, privA, hb, pb, skA); got != "breply" {
+		t.Fatalf("A got %q, want breply", got)
+	}
+	if skA.Len() != 0 {
+		t.Errorf("A stored %d skipped keys with no gap, want 0", skA.Len())
+	}
+
+	// A sends on the new chain; B ratchets past the old chain. PN must store
+	// exactly the one key of gap2 — not a MaxSkip window.
+	hn, pn := seal(t, a, "next")
+	if got := open(t, b, privB, hn, pn, skB); got != "next" {
+		t.Fatalf("B got %q, want next", got)
+	}
+	if skB.Len() != 1 {
+		t.Errorf("B stored %d skipped keys for the one in-flight message, want 1", skB.Len())
+	}
+
+	// The late gap2 must still open through its stored key, and the store
+	// must be empty afterwards.
+	if got := open(t, b, privB, hGap2, pGap2, skB); got != "gap2" {
+		t.Errorf("late old-chain message: got %q, want gap2", got)
+	}
+	if skB.Len() != 0 {
+		t.Errorf("skipped keys must be deleted after use, %d left", skB.Len())
+	}
+}
+
 func TestInitRootKeyIsSymmetricAndOrdered(t *testing.T) {
 	privA, pubA, privB, pubB := newPair(t)
 

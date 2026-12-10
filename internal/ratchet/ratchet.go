@@ -39,9 +39,10 @@ const (
 	headerVersion = 0x01
 )
 
-// headerSize is the size of the serialized ratchet header: version byte +
-// ratchet public key + message number (big endian).
-const headerSize = 1 + KeySize + 4
+// HeaderSize is the size of the serialized ratchet header: version byte +
+// ratchet public key + message number + previous-chain length (all integers
+// big endian).
+const HeaderSize = 1 + KeySize + 4 + 4
 
 var (
 	// ErrNotInitialized reports sealing on a state whose sending chain was
@@ -102,6 +103,14 @@ type State struct {
 	recvChainKey []byte // receiving chain key, nil before the first DH ratchet
 	recvNumber   uint32 // next expected message number of the receiving chain
 
+	// prevChainLen is the number of messages the sending chain that our
+	// current sending chain replaced used. It is captured at every DH
+	// ratchet step (before sendNumber resets) and stamped into the headers
+	// of the next chain as PN, telling the receiver exactly how many old
+	// chain keys may still arrive. It is zero for the first chain of each
+	// party.
+	prevChainLen uint32
+
 	// ratchetPublic/ratchetPrivate are our current (ephemeral) ratchet key
 	// pair, rotated at every DH ratchet step.
 	ratchetPublic  []byte
@@ -119,32 +128,43 @@ type State struct {
 type Header struct {
 	RatchetPub []byte // sender's current ratchet public key (32 bytes)
 	MsgNum     uint32 // message number within the sender's sending chain
+
+	// PrevChainLen (PN) is the number of messages the sender's PREVIOUS
+	// sending chain used. The receiver stores exactly PN - recvNumber keys
+	// of the chain it is leaving behind, so no speculative skip window is
+	// needed. It is zero for the first chain of each party.
+	PrevChainLen uint32
 }
 
-// Marshal serializes the header: version byte, ratchet public key and
-// message number (big endian).
+// Marshal serializes the header: version byte, ratchet public key, message
+// number and previous-chain length (all integers big endian).
 func (h Header) Marshal() []byte {
-	out := make([]byte, headerSize)
+	out := make([]byte, HeaderSize)
 	out[0] = headerVersion
 	copy(out[1:], h.RatchetPub)
 	out[33] = byte(h.MsgNum >> 24)
 	out[34] = byte(h.MsgNum >> 16)
 	out[35] = byte(h.MsgNum >> 8)
 	out[36] = byte(h.MsgNum)
+	out[37] = byte(h.PrevChainLen >> 24)
+	out[38] = byte(h.PrevChainLen >> 16)
+	out[39] = byte(h.PrevChainLen >> 8)
+	out[40] = byte(h.PrevChainLen)
 	return out
 }
 
 // ParseHeader deserializes a header produced by Marshal.
 func ParseHeader(b []byte) (Header, error) {
-	if len(b) != headerSize {
-		return Header{}, fmt.Errorf("%w: expected %d bytes, got %d", ErrBadHeader, headerSize, len(b))
+	if len(b) != HeaderSize {
+		return Header{}, fmt.Errorf("%w: expected %d bytes, got %d", ErrBadHeader, HeaderSize, len(b))
 	}
 	if b[0] != headerVersion {
 		return Header{}, fmt.Errorf("%w: unsupported version %d", ErrBadHeader, b[0])
 	}
 	h := Header{
-		RatchetPub: append([]byte(nil), b[1:1+KeySize]...),
-		MsgNum:     uint32(b[33])<<24 | uint32(b[34])<<16 | uint32(b[35])<<8 | uint32(b[36]),
+		RatchetPub:   append([]byte(nil), b[1:1+KeySize]...),
+		MsgNum:       uint32(b[33])<<24 | uint32(b[34])<<16 | uint32(b[35])<<8 | uint32(b[36]),
+		PrevChainLen: uint32(b[37])<<24 | uint32(b[38])<<16 | uint32(b[39])<<8 | uint32(b[40]),
 	}
 	return h, nil
 }
@@ -263,7 +283,7 @@ func (s *State) associatedData(ctx []byte, hdr Header) []byte {
 	if bytes.Compare(lo, hi) > 0 {
 		lo, hi = hi, lo
 	}
-	ad := make([]byte, 0, len(ctx)+headerSize+2*KeySize)
+	ad := make([]byte, 0, len(ctx)+HeaderSize+2*KeySize)
 	ad = append(ad, ctx...)
 	ad = append(ad, hb...)
 	ad = append(ad, lo...)
