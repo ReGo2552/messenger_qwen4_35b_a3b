@@ -1,0 +1,8 @@
+# Built binary
+/p2pchat
+
+# Local node data (vaults, databases)
+/data/
+
+# OS cruft
+.DS_Store
