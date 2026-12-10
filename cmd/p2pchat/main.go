@@ -1,84 +1,107 @@
 // Command p2pchat is the single binary of the P2PChat node.
 //
-// Stage 1 commands:
+// Commands:
 //
-//	p2pchat init          [--data-dir DIR]
-//	p2pchat whoami        [--data-dir DIR]
-//	p2pchat export-invite [--data-dir DIR] --addr host:port
+//	p2pchat init                       [--data-dir DIR]
+//	p2pchat whoami                     [--data-dir DIR]
+//	p2pchat export-invite  --addr H:P  [--data-dir DIR]
+//	p2pchat add-contact  [--alias A]   [--data-dir DIR] <invite>
+//	p2pchat contacts                   [--data-dir DIR]
+//	p2pchat node         --listen H:P  [--data-dir DIR]
 package main
 
 import (
+	"context"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
+	"syscall"
 
 	"p2pchat/internal/cli"
 	"p2pchat/internal/config"
 )
 
 func main() {
-	if err := run(os.Args[1:], os.Stdout, os.Stderr); err != nil {
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	if err := run(ctx, os.Args[1:], os.Stdout, os.Stderr); err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
 		os.Exit(1)
 	}
 }
 
-func run(args []string, stdout, stderr io.Writer) error {
+func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	if len(args) == 0 {
 		usage(stderr)
 		return errors.New("no command given")
 	}
 
 	cmd, rest := args[0], args[1:]
+	fs, dataDir := newFlagSet(cmd, rest, stderr)
 
-	fs := flag.NewFlagSet(cmd, flag.ContinueOnError)
-	fs.SetOutput(stderr)
-	var dataDir string
-	fs.StringVar(&dataDir, "data-dir", "", "node data directory (default: platform data dir/p2pchat)")
-
-	var addr string
+	var (
+		addr   string
+		listen string
+		alias  string
+	)
 	switch cmd {
 	case "init":
-		if err := fs.Parse(rest); err != nil {
-			return err
-		}
-		dir, err := resolveDataDir(dataDir)
-		if err != nil {
-			return err
-		}
-		return cli.Init(cli.Options{DataDir: dir, Stdout: stdout, Stderr: stderr})
-
 	case "whoami":
-		if err := fs.Parse(rest); err != nil {
-			return err
-		}
-		dir, err := resolveDataDir(dataDir)
-		if err != nil {
-			return err
-		}
-		return cli.Whoami(cli.Options{DataDir: dir, Stdout: stdout, Stderr: stderr})
-
 	case "export-invite":
 		fs.StringVar(&addr, "addr", "", "external address of this node (host:port)")
-		if err := fs.Parse(rest); err != nil {
-			return err
-		}
-		dir, err := resolveDataDir(dataDir)
-		if err != nil {
-			return err
-		}
-		return cli.ExportInvite(cli.Options{DataDir: dir, Addr: addr, Stdout: stdout, Stderr: stderr})
-
+	case "add-contact":
+		fs.StringVar(&alias, "alias", "", "local alias for the contact")
+	case "contacts":
+	case "node":
+		fs.StringVar(&listen, "listen", "", "address to listen on (host:port)")
 	case "help", "-h", "--help":
 		usage(stdout)
 		return nil
-
 	default:
 		usage(stderr)
 		return fmt.Errorf("unknown command %q", cmd)
 	}
+
+	if err := fs.Parse(rest); err != nil {
+		return err
+	}
+	dir, err := resolveDataDir(*dataDir)
+	if err != nil {
+		return err
+	}
+	opts := cli.Options{DataDir: dir, Stdout: stdout, Stderr: stderr}
+
+	switch cmd {
+	case "init":
+		return cli.Init(opts)
+	case "whoami":
+		return cli.Whoami(opts)
+	case "export-invite":
+		opts.Addr = addr
+		return cli.ExportInvite(opts)
+	case "add-contact":
+		if fs.NArg() != 1 {
+			return errors.New("usage: p2pchat add-contact [--data-dir DIR] [--alias ALIAS] <invite>")
+		}
+		return cli.AddContact(opts, fs.Arg(0), alias)
+	case "contacts":
+		return cli.ListContacts(opts)
+	case "node":
+		return cli.RunNode(ctx, opts, listen)
+	}
+	return nil
+}
+
+// newFlagSet creates a FlagSet that already knows the common --data-dir flag.
+func newFlagSet(name string, rest []string, stderr io.Writer) (*flag.FlagSet, *string) {
+	fs := flag.NewFlagSet(name, flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	dataDir := fs.String("data-dir", "", "node data directory (default: platform data dir/p2pchat)")
+	return fs, dataDir
 }
 
 func resolveDataDir(dataDir string) (string, error) {
@@ -95,12 +118,17 @@ Usage:
   p2pchat <command> [flags]
 
 Commands:
-  init            create a new node identity (encrypted vault) and database
-  whoami          show the node identity (PeerID, public keys)
-  export-invite   print the invite string for sharing with a contact
+  init                        create a new node identity (encrypted vault) and database
+  whoami                      show the node identity (PeerID, public keys)
+  export-invite               print the invite string for sharing with a contact
+  add-contact <invite>        import a contact from an invite string
+  contacts                    list local contacts
+  node                        run the P2P node (listener, presence, auto-reconnect)
 
 Flags:
-  --data-dir DIR    node data directory (default: platform data dir/p2pchat)
-  --addr HOST:PORT  node address (required by export-invite)
+  --data-dir DIR      node data directory (default: platform data dir/p2pchat)
+  --addr HOST:PORT    node address (required by export-invite)
+  --listen HOST:PORT  listen address (required by node)
+  --alias NAME        local alias (optional, for add-contact)
 `)
 }

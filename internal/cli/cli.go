@@ -1,16 +1,20 @@
-// Package cli implements the p2pchat commands: init, whoami, export-invite.
+// Package cli implements the p2pchat commands: init, whoami, export-invite,
+// add-contact, contacts and node.
 package cli
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 
 	"p2pchat/internal/config"
+	"p2pchat/internal/contacts"
 	"p2pchat/internal/identity"
 	"p2pchat/internal/invite"
 	"p2pchat/internal/keystore"
+	"p2pchat/internal/node"
 	"p2pchat/internal/prompt"
 	"p2pchat/internal/store"
 )
@@ -135,4 +139,131 @@ func loadIdentity(opts Options, cfg config.Config) (*identity.Identity, error) {
 		return nil, err
 	}
 	return keystore.Load(cfg.KeystorePath(), password)
+}
+
+// AddContact imports a contact from an invite string into the local database.
+// The invite signature is verified by invite.Parse before anything is stored.
+func AddContact(opts Options, inviteStr, alias string) error {
+	cfg, err := opts.config()
+	if err != nil {
+		return err
+	}
+	if inviteStr == "" {
+		return errors.New("invite string is required")
+	}
+	if err := requireInitialized(cfg); err != nil {
+		return err
+	}
+	inv, err := invite.Parse(inviteStr)
+	if err != nil {
+		return err
+	}
+
+	db, err := store.Open(cfg.DBPath())
+	if err != nil {
+		return fmt.Errorf("open database: %w", err)
+	}
+	defer db.Close()
+
+	if err := contacts.Add(context.Background(), db, inv, alias); err != nil {
+		return err
+	}
+	fmt.Fprintf(opts.Stdout, "Contact added.\nPeerID: %s\nAddr:   %s\n", inv.PeerID, inv.Addr)
+	return nil
+}
+
+// ListContacts prints the local contact list.
+func ListContacts(opts Options) error {
+	cfg, err := opts.config()
+	if err != nil {
+		return err
+	}
+	if err := requireInitialized(cfg); err != nil {
+		return err
+	}
+
+	db, err := store.Open(cfg.DBPath())
+	if err != nil {
+		return fmt.Errorf("open database: %w", err)
+	}
+	defer db.Close()
+
+	list, err := contacts.List(context.Background(), db)
+	if err != nil {
+		return err
+	}
+	if len(list) == 0 {
+		fmt.Fprintln(opts.Stdout, "No contacts yet. Add one with: p2pchat add-contact <invite>")
+		return nil
+	}
+	for i, c := range list {
+		verified := "unverified"
+		if c.Verified {
+			verified = "verified"
+		}
+		alias := c.Alias
+		if alias == "" {
+			alias = "(no alias)"
+		}
+		addr := c.Addr
+		if addr == "" {
+			addr = "(no address)"
+		}
+		fmt.Fprintf(opts.Stdout, "%d. %s\n   PeerID: %s\n   Addr:   %s\n   Ed25519: %x\n   X25519:  %x\n   State:  %s\n\n",
+			i+1, alias, c.PeerID, addr, c.Ed25519Pub, c.X25519Pub, verified)
+	}
+	return nil
+}
+
+// RunNode starts the P2P node (TCP listener, presence tracking, automatic
+// reconnects) and blocks until ctx is cancelled. It unlocks the vault with
+// the node's master password.
+func RunNode(ctx context.Context, opts Options, listenAddr string) error {
+	cfg, err := opts.config()
+	if err != nil {
+		return err
+	}
+	if listenAddr == "" {
+		return errors.New("--listen is required (host:port, for example 0.0.0.0:8472)")
+	}
+	id, err := loadIdentity(opts, cfg)
+	if err != nil {
+		return err
+	}
+
+	db, err := store.Open(cfg.DBPath())
+	if err != nil {
+		return fmt.Errorf("open database: %w", err)
+	}
+	defer db.Close()
+
+	n, err := node.New(node.Config{
+		Identity:   id,
+		DB:         db,
+		ListenAddr: listenAddr,
+		Logger: func(format string, args ...any) {
+			fmt.Fprintf(opts.Stdout, format+"\n", args...)
+		},
+	})
+	if err != nil {
+		return err
+	}
+	if err := n.Start(); err != nil {
+		return err
+	}
+	fmt.Fprintf(opts.Stdout, "Node started. PeerID: %s\nListening on: %s\n", id.PeerID(), n.Addr())
+
+	<-ctx.Done()
+	fmt.Fprintln(opts.Stdout, "Shutting down...")
+	return n.Stop()
+}
+
+func requireInitialized(cfg config.Config) error {
+	if _, err := os.Stat(cfg.DBPath()); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("node is not initialized (%s not found); run: p2pchat init", cfg.DBPath())
+		}
+		return fmt.Errorf("check database: %w", err)
+	}
+	return nil
 }
