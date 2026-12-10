@@ -34,11 +34,6 @@ import (
 const MaxBodySize = 60000
 
 var (
-	// ErrNotInitializedForPeer reports that this node has not received any
-	// message from the peer yet, so no ratchet sending chain exists. The
-	// peer must send first; their message bootstraps the session.
-	ErrNotInitializedForPeer = errors.New("messenger: no ratchet session yet; the peer must send you a message first")
-
 	// ErrBodyTooLarge reports an oversized message body.
 	ErrBodyTooLarge = errors.New("messenger: message body too large")
 )
@@ -144,10 +139,20 @@ func (m *Messenger) Send(ctx context.Context, peerID, body string) ([]byte, erro
 		return nil, err
 	}
 
+	// First DH rotation, sender-initiated: the low side rotates exactly
+	// once, after its first received message, right before sealing its next
+	// message. The high side mirrors the rotation with its static private
+	// key when it opens the message (see ratchet.RotateRatchet).
+	if err := state.RotateRatchet(); err != nil {
+		return nil, fmt.Errorf("messenger: ratchet rotate: %w", err)
+	}
+
 	hdr, payload, err := state.Seal(envelopeContext(TypeMessage, msgID), []byte(body))
 	if err != nil {
 		if errors.Is(err, ratchet.ErrNotInitialized) {
-			return nil, fmt.Errorf("%w (peer %s)", ErrNotInitializedForPeer, contact.PeerID)
+			// Defensive: states from loadState are always initialized for
+			// sending; reach this only on a corrupted state.
+			return nil, fmt.Errorf("messenger: seal: %w (peer %s)", err, contact.PeerID)
 		}
 		return nil, fmt.Errorf("messenger: seal: %w", err)
 	}

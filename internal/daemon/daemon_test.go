@@ -387,8 +387,9 @@ func TestEndToEndViaAPI(t *testing.T) {
 	aliceEvents := subscribeEvents(t, aliceSrv)
 	bobEvents := subscribeEvents(t, bobSrv)
 
-	// The ratchet initiator is the side with the smaller static X25519
-	// public key; only that side can seal the first message.
+	// Either side may seal the first message; for determinism the sender
+	// is the side with the smaller static X25519 public key (the ratchet
+	// initiator).
 	senderSrv, senderName, senderEvents := aliceSrv, "alice", aliceEvents
 	receiverSrv, receiverName, receiverEvents := bobSrv, "bob", bobEvents
 	if bytes.Compare(aliceID.X25519Public(), bobID.X25519Public()) > 0 {

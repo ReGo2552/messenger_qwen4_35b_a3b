@@ -67,34 +67,191 @@ func TestRolesAndRootKeyAgreement(t *testing.T) {
 	if b.Role() != RoleResponder {
 		t.Errorf("B should be the responder")
 	}
-	if !a.InitializedForSending() {
-		t.Errorf("initiator must have a sending chain right after New")
-	}
-	if b.InitializedForSending() {
-		t.Errorf("responder must not have a sending chain before the first message")
+	// The symmetric bootstrap initializes BOTH sides for sending and
+	// receiving right away: either side may seal the first message.
+	for name, s := range map[string]*State{"A": a, "B": b} {
+		if !s.InitializedForSending() {
+			t.Errorf("%s must have a sending chain right after New", name)
+		}
+		if s.recvChainKey == nil {
+			t.Errorf("%s must have a receiving chain right after New", name)
+		}
+		if s.receivedAny {
+			t.Errorf("%s must not have received anything yet", name)
+		}
 	}
 
-	// The root keys must agree deterministically on both sides.
-	rootA, err := InitRootKey(privA, pubA, pubB)
+	// The root keys must agree deterministically on both sides, and the
+	// role decides the direction of the pre-derived chains: the low side
+	// sends on chainLowToHigh, the high side on chainHighToLow.
+	rootA, lowA, highA, err := InitSessionKeys(privA, pubA, pubB)
 	if err != nil {
 		t.Fatal(err)
 	}
-	rootB, err := InitRootKey(privB, pubB, pubA)
+	rootB, lowB, highB, err := InitSessionKeys(privB, pubB, pubA)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !bytes.Equal(rootA, rootB) {
 		t.Errorf("initial root keys differ")
 	}
+	if !bytes.Equal(lowA, lowB) || !bytes.Equal(highA, highB) {
+		t.Errorf("initial chain keys differ between the two derivations")
+	}
+	if !bytes.Equal(a.sendChainKey, lowA) || !bytes.Equal(a.recvChainKey, highA) {
+		t.Errorf("initiator chains are on the wrong direction")
+	}
+	if !bytes.Equal(b.sendChainKey, highB) || !bytes.Equal(b.recvChainKey, lowB) {
+		t.Errorf("responder chains are on the wrong direction")
+	}
+	// The local ratchet public key starts as our own static key, the
+	// remote one as the peer's; no ephemeral exists yet.
+	if !bytes.Equal(a.ratchetPublic, pubA) || !bytes.Equal(a.remoteRatchet, pubB) {
+		t.Errorf("A ratchet endpoints wrong: pub=% x remote=% x", a.ratchetPublic, a.remoteRatchet)
+	}
+	if len(a.ratchetPrivate) != 0 || len(b.ratchetPrivate) != 0 {
+		t.Errorf("no ephemeral ratchet key may exist before the first rotation")
+	}
 }
 
-func TestResponderCannotSealBeforeFirstMessage(t *testing.T) {
-	_, pubA, privB, pubB := newPair(t)
+// TestEitherSideCanSealFirstMessage is the regression test for the
+// RoleResponder first-message defect: before the symmetric bootstrap only
+// the initiator could seal, and the responder failed with
+// ErrNotInitialized before its first receive. Now BOTH directions may open
+// the conversation, and the pre-rotation headers carry the sender's static
+// key so the receiver needs no ratchet step to open them.
+func TestEitherSideCanSealFirstMessage(t *testing.T) {
+	privA, pubA, privB, pubB := newPair(t)
+	a := mustNew(t, privA, pubA, pubB)
 	b := mustNew(t, privB, pubB, pubA)
+	skA := NewInMemorySkippedKeys()
+	skB := NewInMemorySkippedKeys()
 
-	_, _, err := b.Seal(testCtx, []byte("too early"))
-	if !errors.Is(err, ErrNotInitialized) {
-		t.Errorf("expected ErrNotInitialized, got %v", err)
+	// The HIGH side (B) seals the first message.
+	h1, p1 := seal(t, b, "first from B")
+	if !bytes.Equal(h1.RatchetPub, pubB) {
+		t.Errorf("pre-rotation header must carry B's static key, got % x", h1.RatchetPub)
+	}
+	if h1.PrevChainLen != 0 {
+		t.Errorf("pre-rotation PN = %d, want 0", h1.PrevChainLen)
+	}
+	// The LOW side opens it on its current chain — no ratchet step.
+	if got := open(t, a, privA, h1, p1, skA); got != "first from B" {
+		t.Fatalf("A got %q, want %q", got, "first from B")
+	}
+	if !a.receivedAny {
+		t.Errorf("A must record that it received a message")
+	}
+
+	// The LOW side replies on its own pre-derived chain; again no step.
+	h2, p2 := seal(t, a, "reply from A")
+	if !bytes.Equal(h2.RatchetPub, pubA) {
+		t.Errorf("pre-rotation header must carry A's static key, got % x", h2.RatchetPub)
+	}
+	if got := open(t, b, privB, h2, p2, skB); got != "reply from A" {
+		t.Fatalf("B got %q, want %q", got, "reply from A")
+	}
+}
+
+// TestSimultaneousFirstSends covers the startup race the design must
+// survive: both parties create their state and seal their first message
+// before either has received anything. The messages travel on the two
+// pre-derived chains and open on the peer's current chain without a step;
+// the conversation then continues through the sender-initiated rotation.
+func TestSimultaneousFirstSends(t *testing.T) {
+	privA, pubA, privB, pubB := newPair(t)
+	a := mustNew(t, privA, pubA, pubB)
+	b := mustNew(t, privB, pubB, pubA)
+	skA := NewInMemorySkippedKeys()
+	skB := NewInMemorySkippedKeys()
+
+	// Both sides seal independently, offline from each other.
+	hA, pA := seal(t, a, "A first")
+	hB, pB := seal(t, b, "B first")
+
+	// Delivery in either order must work.
+	if got := open(t, b, privB, hA, pA, skB); got != "A first" {
+		t.Fatalf("B got %q, want %q", got, "A first")
+	}
+	if got := open(t, a, privA, hB, pB, skA); got != "B first" {
+		t.Fatalf("A got %q, want %q", got, "B first")
+	}
+
+	// The conversation continues: the low side's next send performs the
+	// sender-initiated rotation; the high side mirrors it with its static
+	// private key inside its ratchet step.
+	if err := a.RotateRatchet(); err != nil {
+		t.Fatalf("RotateRatchet: %v", err)
+	}
+	h3, p3 := seal(t, a, "A after rotation")
+	if bytes.Equal(h3.RatchetPub, pubA) {
+		t.Errorf("rotated header must carry a fresh ephemeral key, not the static one")
+	}
+	if h3.PrevChainLen != 1 {
+		t.Errorf("PN = %d, want 1 (the one pre-rotation message)", h3.PrevChainLen)
+	}
+	if got := open(t, b, privB, h3, p3, skB); got != "A after rotation" {
+		t.Fatalf("B got %q, want %q", got, "A after rotation")
+	}
+	h4, p4 := seal(t, b, "B reply")
+	if got := open(t, a, privA, h4, p4, skA); got != "B reply" {
+		t.Fatalf("A got %q, want %q", got, "B reply")
+	}
+}
+
+// TestRotateRatchetGates verifies the conditions of the single
+// sender-initiated rotation: it is a no-op before the first message was
+// received (the chain switch waits until the session is confirmed
+// bidirectional), and it is a no-op for the high side forever (exactly one
+// side rotates explicitly).
+func TestRotateRatchetGates(t *testing.T) {
+	privA, pubA, privB, pubB := newPair(t)
+
+	// Fresh initiator: rotation before any receive is a no-op.
+	a := mustNew(t, privA, pubA, pubB)
+	sendKeyBefore := append([]byte(nil), a.sendChainKey...)
+	if err := a.RotateRatchet(); err != nil {
+		t.Fatalf("RotateRatchet: %v", err)
+	}
+	if !bytes.Equal(a.sendChainKey, sendKeyBefore) || len(a.ratchetPrivate) != 0 {
+		t.Errorf("RotateRatchet must be a no-op before the first receive")
+	}
+
+	// The high side never rotates explicitly, even after receiving.
+	b := mustNew(t, privB, pubB, pubA)
+	skA := NewInMemorySkippedKeys()
+	skB := NewInMemorySkippedKeys()
+	h, p := seal(t, a, "trigger")
+	if _, err := b.Open(privB, h, testCtx, p, skB); err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	sendKeyB := append([]byte(nil), b.sendChainKey...)
+	if err := b.RotateRatchet(); err != nil {
+		t.Fatalf("RotateRatchet: %v", err)
+	}
+	if !bytes.Equal(b.sendChainKey, sendKeyB) || len(b.ratchetPrivate) != 0 {
+		t.Errorf("the high side must never rotate explicitly")
+	}
+
+	// After receiving, the low side's rotation takes effect exactly once:
+	// a second call is a no-op (ratchetPrivate is set, later rotations go
+	// through the standard receive-triggered ratchetStep).
+	h2, p2 := seal(t, b, "from B to A")
+	if _, err := a.Open(privA, h2, testCtx, p2, skA); err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if err := a.RotateRatchet(); err != nil {
+		t.Fatalf("RotateRatchet: %v", err)
+	}
+	if len(a.ratchetPrivate) == 0 || bytes.Equal(a.ratchetPublic, pubA) {
+		t.Fatalf("rotation must install a fresh ephemeral key pair")
+	}
+	ephPub := append([]byte(nil), a.ratchetPublic...)
+	if err := a.RotateRatchet(); err != nil {
+		t.Fatalf("RotateRatchet (second): %v", err)
+	}
+	if !bytes.Equal(a.ratchetPublic, ephPub) {
+		t.Errorf("a second RotateRatchet must be a no-op")
 	}
 }
 
@@ -105,7 +262,7 @@ func TestTwoWayExchange(t *testing.T) {
 	skA := NewInMemorySkippedKeys()
 	skB := NewInMemorySkippedKeys()
 
-	// A -> B (first message bootstraps B's session).
+	// A -> B: the first message opens on B's pre-derived chain, no step.
 	h1, p1 := seal(t, a, "hello from A")
 	if got := open(t, b, privB, h1, p1, skB); got != "hello from A" {
 		t.Errorf("B got %q", got)
@@ -338,7 +495,7 @@ func TestPrevChainLenBoundsSkippedKeys(t *testing.T) {
 	skA := NewInMemorySkippedKeys()
 	skB := NewInMemorySkippedKeys()
 
-	// Bootstrap: A -> B.
+	// First message on the initial chain: A -> B.
 	h, p := seal(t, a, "m0")
 	open(t, b, privB, h, p, skB)
 
@@ -415,8 +572,28 @@ func TestInitRootKeyIsSymmetricAndOrdered(t *testing.T) {
 		t.Errorf("root keys differ for the same key pair")
 	}
 
+	// The full session derivation is symmetric too, and the three secrets
+	// are domain-separated (distinct HKDF labels → distinct values).
+	rootA, lowA, highA, err := InitSessionKeys(privA, pubA, pubB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootB, lowB, highB, err := InitSessionKeys(privB, pubB, pubA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(rootA, rootB) || !bytes.Equal(lowA, lowB) || !bytes.Equal(highA, highB) {
+		t.Errorf("session keys differ for the same key pair")
+	}
+	if bytes.Equal(rootA, lowA) || bytes.Equal(rootA, highA) || bytes.Equal(lowA, highA) {
+		t.Errorf("session keys must be domain-separated")
+	}
+
 	// Wrong key sizes are rejected.
 	if _, err := InitRootKey(privA[:31], pubA, pubB); !errors.Is(err, ErrInvalidKeySize) {
+		t.Errorf("expected ErrInvalidKeySize, got %v", err)
+	}
+	if _, _, _, err := InitSessionKeys(privA, pubA, pubB[:31]); !errors.Is(err, ErrInvalidKeySize) {
 		t.Errorf("expected ErrInvalidKeySize, got %v", err)
 	}
 }

@@ -84,8 +84,8 @@ func TestSendMessageMsgIDAndEchoes(t *testing.T) {
 	aliceEvents := subscribeEvents(t, aliceSrv)
 	bobEvents := subscribeEvents(t, bobSrv)
 
-	// The ratchet initiator is the side with the smaller X25519 pub; only
-	// that side can seal the first message.
+	// Either side may seal the first message; the sender is the side with
+	// the smaller X25519 pub (the ratchet initiator), for determinism.
 	senderSrv, senderName := aliceSrv, "alice"
 	receiverSrv, receiverName := bobSrv, "bob"
 	receiverEvents := bobEvents
@@ -147,7 +147,8 @@ func TestUnreadCountsAndMarkRead(t *testing.T) {
 	addContactViaAPI(t, bobSrv, aliceID, aliceNode, "alice")
 	addContactViaAPI(t, aliceSrv, bobID, bobNode, "bob")
 
-	// Sender is the ratchet initiator (smaller X25519 pub).
+	// Sender is the ratchet initiator (smaller X25519 pub), for
+	// determinism; either side could send first.
 	senderSrv, senderName := aliceSrv, "alice"
 	receiverSrv, receiverName := bobSrv, "bob"
 	if bytes.Compare(bobID.X25519Public(), aliceID.X25519Public()) < 0 {

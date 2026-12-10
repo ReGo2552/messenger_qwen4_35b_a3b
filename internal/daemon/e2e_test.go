@@ -105,8 +105,8 @@ func (p *e2ePeer) peerID() string { return p.id.PeerID() }
 
 // startE2EPair starts alice and bob with full API servers and WS
 // subscriptions, then returns them ordered so that the FIRST peer is the
-// ratchet initiator: the side with the smaller static X25519 public key is
-// the only one that can seal the first message of a conversation.
+// ratchet initiator (the side with the smaller static X25519 public key).
+// Either side may seal the first message; the ordering is for determinism.
 func startE2EPair(t *testing.T) (sender, receiver *e2ePeer) {
 	t.Helper()
 	aliceID, aliceDB, aliceMsg, aliceNode, aliceSrv := startPeer(t, "alice")

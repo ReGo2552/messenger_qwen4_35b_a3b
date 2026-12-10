@@ -6,13 +6,14 @@ import (
 )
 
 // Open decrypts a message sealed by the peer and advances the receiving
-// state. myStaticPriv is the caller's static X25519 private key; it is used
-// for the first DH ratchet step (the responder bootstraps against the
-// initiator's ephemeral key with its static private key) and is never
-// stored. ctx is the caller-associated data prefix bound into the AEAD (the
-// messenger binds envelope type and message id); sk is the skipped-key
-// store, which Open reads from and only writes to once the whole operation
-// succeeds.
+// state, recording that at least one message arrived (receivedAny — the
+// sender-initiated rotation waits for it). myStaticPriv is the caller's
+// static X25519 private key; it is used for the mirrored DH of the first
+// rotation (the high side bootstraps against the low side's fresh ephemeral
+// key with its static private key) and is never stored. ctx is the
+// caller-associated data prefix bound into the AEAD (the messenger binds
+// envelope type and message id); sk is the skipped-key store, which Open
+// reads from and only writes to once the whole operation succeeds.
 //
 // The method supports:
 //
@@ -42,6 +43,7 @@ func (s *State) Open(myStaticPriv []byte, hdr Header, ctx, payload []byte, sk Sk
 		if err := sk.Delete(hdr.RatchetPub, hdr.MsgNum); err != nil {
 			return nil, err
 		}
+		s.receivedAny = true
 		return pt, nil
 	}
 
@@ -55,6 +57,7 @@ func (s *State) Open(myStaticPriv []byte, hdr Header, ctx, payload []byte, sk Sk
 		if err := saves.apply(sk); err != nil {
 			return nil, err
 		}
+		s.receivedAny = true
 		return pt, nil
 	}
 
@@ -70,6 +73,7 @@ func (s *State) Open(myStaticPriv []byte, hdr Header, ctx, payload []byte, sk Sk
 	if err != nil {
 		return nil, err
 	}
+	work.receivedAny = true
 	*s = work
 	if err := saves.apply(sk); err != nil {
 		return nil, err
@@ -124,10 +128,10 @@ func (s *State) openOnCurrentChain(hdr Header, ctx, payload []byte, saves *skipS
 // can be opened later. The sender's header tells us exactly how many old
 // chain keys can still arrive (PN, the previous chain length): we store the
 // keys of the message numbers recvNumber..PN-1 and nothing more — no
-// speculative MaxSkip window. The first ratchet of the responder is special:
-// the peer bootstrapped its sending chain against our static public key, so
-// the mirroring DH uses our static private key (signalled by the empty
-// ratchet private key).
+// speculative MaxSkip window. The very first step of the high side is
+// special: the low side's sender-initiated rotation ratcheted against our
+// static public key, so the mirroring DH uses our static private key
+// (signalled by the empty ratchet private key).
 func (s *State) ratchetStep(myStaticPriv []byte, hdr Header, saves *skipSaves) error {
 	remotePub := hdr.RatchetPub
 	if len(remotePub) != KeySize {

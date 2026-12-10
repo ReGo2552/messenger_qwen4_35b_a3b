@@ -2,10 +2,12 @@ package ratchet
 
 import "fmt"
 
-// stateVersion is the format version of the serialized state. Version 0x02
-// added the prevChainLen field (the PN of the last replaced sending chain);
-// states serialized by 0x01 are rejected on load.
-const stateVersion = 0x02
+// stateVersion is the format version of the serialized state. Version 0x03
+// made the session fully symmetric (both chains and the local ratchet public
+// key exist from the start) and added the receivedAny flag; states from
+// earlier versions are rejected on load and recreated from the deterministic
+// key derivation.
+const stateVersion = 0x03
 
 // MarshalState serializes the ratchet state for the ratchet_states table.
 //
@@ -15,21 +17,24 @@ const stateVersion = 0x02
 //	myStaticPub 32 | theirStaticPub 32 | rootKey 32 | prevChainLen u32 |
 //	hasSend u8 [sendChainKey 32 | sendNumber u32] |
 //	hasRecv u8 [recvChainKey 32 | recvNumber u32] |
-//	hasRatchet u8 [ratchetPublic 32 | ratchetPrivate 32] |
-//	remoteRatchet 32
+//	ratchetPublic 32 | hasRatchetPriv u8 [ratchetPrivate 32] |
+//	remoteRatchet 32 | receivedAny u8
 //
 // The static X25519 private key is not part of the serialization; it stays
-// in the encrypted vault and is passed to Open by the caller.
+// in the encrypted vault and is passed to Open by the caller. The ratchet
+// public key is unconditional (the local static key until the first
+// rotation); only the ephemeral private key is optional — an empty one
+// signals that the mirroring DH must use the static private key.
 func MarshalState(s *State) []byte {
-	n := 1 + 1 + 3*KeySize + 4 + 1 + 1 + 1 + 1 + 2*KeySize + KeySize
+	n := 1 + 1 + 3*KeySize + 4 + 1 + 1 + KeySize + 1 + KeySize + 1
 	if s.sendChainKey != nil {
 		n += KeySize + 4
 	}
 	if s.recvChainKey != nil {
 		n += KeySize + 4
 	}
-	if s.ratchetPublic != nil {
-		n += 2 * KeySize
+	if len(s.ratchetPrivate) != 0 {
+		n += KeySize
 	}
 	out := make([]byte, 0, n)
 	out = append(out, stateVersion)
@@ -55,15 +60,20 @@ func MarshalState(s *State) []byte {
 		out = append(out, 0)
 	}
 
-	if s.ratchetPublic != nil {
+	out = append(out, s.ratchetPublic...)
+	if len(s.ratchetPrivate) != 0 {
 		out = append(out, 1)
-		out = append(out, s.ratchetPublic...)
 		out = append(out, s.ratchetPrivate...)
 	} else {
 		out = append(out, 0)
 	}
 
 	out = append(out, s.remoteRatchet...)
+	if s.receivedAny {
+		out = append(out, 1)
+	} else {
+		out = append(out, 0)
+	}
 	return out
 }
 
@@ -145,26 +155,39 @@ func UnmarshalState(b []byte) (*State, error) {
 		return nil, fmt.Errorf("%w: invalid hasRecv flag %d", ErrBadState, hasRecv)
 	}
 
-	hasRatchet, err := r.u8()
+	s.ratchetPublic, err = r.bytes(KeySize)
 	if err != nil {
 		return nil, err
 	}
-	if hasRatchet == 1 {
-		s.ratchetPublic, err = r.bytes(KeySize)
-		if err != nil {
-			return nil, err
-		}
+
+	hasRatchetPriv, err := r.u8()
+	if err != nil {
+		return nil, err
+	}
+	if hasRatchetPriv == 1 {
 		s.ratchetPrivate, err = r.bytes(KeySize)
 		if err != nil {
 			return nil, err
 		}
-	} else if hasRatchet != 0 {
-		return nil, fmt.Errorf("%w: invalid hasRatchet flag %d", ErrBadState, hasRatchet)
+	} else if hasRatchetPriv != 0 {
+		return nil, fmt.Errorf("%w: invalid hasRatchetPriv flag %d", ErrBadState, hasRatchetPriv)
 	}
 
 	s.remoteRatchet, err = r.bytes(KeySize)
 	if err != nil {
 		return nil, err
+	}
+	receivedAny, err := r.u8()
+	if err != nil {
+		return nil, err
+	}
+	switch receivedAny {
+	case 0:
+		s.receivedAny = false
+	case 1:
+		s.receivedAny = true
+	default:
+		return nil, fmt.Errorf("%w: invalid receivedAny flag %d", ErrBadState, receivedAny)
 	}
 	if r.remaining() != 0 {
 		return nil, fmt.Errorf("%w: %d trailing bytes", ErrBadState, r.remaining())

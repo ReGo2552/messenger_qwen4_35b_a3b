@@ -129,22 +129,13 @@ if ! wait_api "$BOB_UI" "$BOB/daemon.token"; then
 	die "демон bob не поднялся"
 fi
 
-# Дымовой тест. Первое сообщение в диалоге может отправить только инициатор
-# ratchet: сторона с лексикографически меньшим статическим X25519-ключом.
-xa=$(printf '%s\n' "$PW" | "$BIN" whoami --data-dir "$ALICE" | awk '/^X25519:/ {print $2}')
-xb=$(printf '%s\n' "$PW" | "$BIN" whoami --data-dir "$BOB" | awk '/^X25519:/ {print $2}')
-if [[ "$xa" < "$xb" ]]; then
-	from=alice; fdir=$ALICE; fui=$ALICE_UI; tui=$BOB_UI; fpeer=alice; tpeer=bob
-else
-	from=bob; fdir=$BOB; fui=$BOB_UI; tui=$ALICE_UI; fpeer=bob; tpeer=alice
-fi
-
-ftok=$(cat "$fdir/daemon.token")
-if [ "$from" = alice ]; then
-	ttok=$(cat "$BOB/daemon.token")
-else
-	ttok=$(cat "$ALICE/daemon.token")
-fi
+# Дымовой тест: обе стороны сессии могут отправить первое сообщение
+# (симметричная инициализация ratchet), поэтому всегда шлём от alice к bob.
+from=alice
+fui=$ALICE_UI; fpeer=alice
+tui=$BOB_UI; tpeer=bob
+ftok=$(cat "$ALICE/daemon.token")
+ttok=$(cat "$BOB/daemon.token")
 
 body="hello from demo.sh $(date +%s)"
 log "Дымовой тест: $from -> $tpeer ..."

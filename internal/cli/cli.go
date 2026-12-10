@@ -264,10 +264,6 @@ func Send(opts Options, peer, text string) error {
 	}
 	msgID, err := msg.Send(ctx, peerID, text)
 	if err != nil {
-		if errors.Is(err, messenger.ErrNotInitializedForPeer) {
-			return fmt.Errorf("%w\nKeep the node running and ask the peer to message you first; "+
-				"their message establishes the ratchet session.", err)
-		}
 		return err
 	}
 	fmt.Fprintf(opts.Stdout, "Message queued (pending, will be delivered by the node).\nMsgID: %x\nPeerID: %s\n", msgID, peerID)

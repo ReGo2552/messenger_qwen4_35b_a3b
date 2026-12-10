@@ -5,18 +5,24 @@
 // header and both parties' static public keys. Out-of-order delivery is
 // supported through skipped message keys with a hard MaxSkip limit.
 //
-// Session initialization is deterministic and race-free: the initial root
-// key is HKDF-SHA256 over the symmetric X25519 ECDH secret of the two
-// static keys, so both parties derive the same value independently of who
-// connects or sends first. Roles are assigned by comparing the static
-// public keys: the owner of the lexicographically smaller static public key
-// is the initiator and bootstraps the first sending chain with a DH between
-// a fresh ephemeral key and the responder's static key; the responder
-// mirrors that DH with its static private key when it opens the first
-// message (X25519 is commutative). Every later direction change rotates the
-// ephemeral key pair via a standard DH ratchet step. Because every derived
-// value depends only on the static keys and locally generated ephemerals,
-// simultaneous startup from both sides cannot race.
+// Session initialization is deterministic, symmetric and race-free: the root
+// key and both initial chain keys are HKDF-SHA256 over the symmetric X25519
+// ECDH secret of the two static keys, so both parties derive the same values
+// independently of who connects or sends first. Roles are assigned by
+// comparing the static public keys: the owner of the lexicographically
+// smaller static public key ("low") sends on the low-to-high chain and
+// receives on the high-to-low chain; the other party does the reverse. BOTH
+// sides are initialized for sending and receiving right away, so either side
+// may seal the first message — even offline, and even simultaneously.
+//
+// The first DH ratchet rotation is sender-initiated: once the low side has
+// received at least one message, its next send rotates its ephemeral key
+// pair against the peer's static key; the high side mirrors that DH with its
+// static private key when it opens the message (X25519 is commutative).
+// After that, every direction change follows the standard Signal flow: a
+// receive-triggered two-DH ratchet step. Because every derived value depends
+// only on the static keys and locally generated ephemerals, simultaneous
+// startup from both sides cannot race.
 package ratchet
 
 import (
@@ -45,9 +51,9 @@ const (
 const HeaderSize = 1 + KeySize + 4 + 4
 
 var (
-	// ErrNotInitialized reports sealing on a state whose sending chain was
-	// never established. The responder has no sending chain until it has
-	// received (and ratcheted) the initiator's first message.
+	// ErrNotInitialized reports sealing on a state whose sending chain is
+	// missing. States from New are always initialized for sending, so this
+	// is a defensive check only (e.g. a hand-crafted zero value).
 	ErrNotInitialized = errors.New("ratchet: session is not initialized for sending")
 
 	// ErrMaxSkipExceeded reports an out-of-order message that would require
@@ -70,15 +76,20 @@ var (
 
 // Role identifies one party of a conversation. Roles are assigned
 // deterministically by comparing the static X25519 public keys, so both
-// parties agree without any negotiation.
+// parties agree without any negotiation. The role only fixes the direction
+// of the pre-derived chains: it does not grant the right to send first —
+// either side may seal the first message.
 type Role uint8
 
 const (
 	// RoleInitiator is the party owning the lexicographically smaller
-	// static public key. It bootstraps the first sending chain.
+	// static public key ("low"). It sends on the low-to-high chain and
+	// performs the single sender-initiated ratchet rotation.
 	RoleInitiator Role = iota
-	// RoleResponder is the party owning the larger static public key. It
-	// initializes its first receiving chain from the initiator's header.
+	// RoleResponder is the party owning the larger static public key
+	// ("high"). It sends on the high-to-low chain and never rotates
+	// explicitly; it derives fresh chains through receive-triggered
+	// ratchet steps.
 	RoleResponder
 )
 
@@ -97,11 +108,19 @@ type State struct {
 
 	rootKey []byte // current root key
 
-	sendChainKey []byte // sending chain key, nil before the first DH ratchet
+	sendChainKey []byte // sending chain key (always set by New)
 	sendNumber   uint32 // next message number of the sending chain
 
-	recvChainKey []byte // receiving chain key, nil before the first DH ratchet
+	recvChainKey []byte // receiving chain key (always set by New)
 	recvNumber   uint32 // next expected message number of the receiving chain
+
+	// receivedAny records that at least one message (or signal) has been
+	// successfully opened on this state. The sender-initiated rotation
+	// (RotateRatchet) waits for it, so the one-shot chain switch happens
+	// only after the session is confirmed bidirectional; that keeps the
+	// mirror invariant (the receiver's static-private DH from the same
+	// root key) exact for every interleaving.
+	receivedAny bool
 
 	// prevChainLen is the number of messages the sending chain that our
 	// current sending chain replaced used. It is captured at every DH
@@ -112,13 +131,18 @@ type State struct {
 	prevChainLen uint32
 
 	// ratchetPublic/ratchetPrivate are our current (ephemeral) ratchet key
-	// pair, rotated at every DH ratchet step.
+	// pair. ratchetPublic starts out as our static public key (messages are
+	// sealed with it until the first rotation); ratchetPrivate stays empty
+	// until the first ratchet step or rotation, which is exactly what
+	// signals that the mirroring DH must use the static private key.
 	ratchetPublic  []byte
 	ratchetPrivate []byte
 
 	// remoteRatchet is the latest remote ratchet public key we have
 	// ratcheted against. It starts out as the peer's static public key, so
-	// the peer's first ephemeral header always triggers a DH ratchet step.
+	// the peer's pre-rotation messages (stamped with their static key) open
+	// on the current chains without a step; the first header carrying a new
+	// ephemeral key triggers the mirrored ratchet step.
 	remoteRatchet []byte
 }
 
@@ -169,22 +193,25 @@ func ParseHeader(b []byte) (Header, error) {
 	return h, nil
 }
 
-// New creates the conversation state for one party. The role is determined
-// by comparing the static public keys (see RoleForKeys). myStaticPriv is the
-// caller's static X25519 private key; it is required to open the first
-// messages of the responder and is never stored in the state.
+// New creates the conversation state for one party. myStaticPriv is the
+// caller's static X25519 private key; it is needed only for the key
+// derivation (the X25519 ECDH secret) and is never stored in the state.
 //
-// For the initiator the first sending chain is established immediately (a
-// fresh ephemeral key pair ratcheted against the responder's static key),
-// so messages can be sealed right away even while the peer is offline. For
-// the responder the state carries only the agreed root key until the first
-// message arrives. Neither constructor performs network I/O, so both sides
-// can initialize simultaneously without racing.
+// Both sides are fully initialized for sending AND receiving right away: the
+// shared root key and both initial chain keys come from the deterministic
+// static-key derivation (see InitSessionKeys), and the role only decides
+// which chain each side sends and receives on. Either side may therefore
+// seal the first message, even while the peer is offline or while both sides
+// start simultaneously — no network interaction is needed to break a tie.
+// ratchetPublic starts out as our own static public key and remoteRatchet as
+// the peer's; the first DH rotation (RotateRatchet on the low side, mirrored
+// by a receive-triggered ratchet step on the high side) replaces them with
+// fresh ephemerals.
 func New(myStaticPriv, myStaticPub, theirStaticPub []byte) (*State, error) {
 	if len(myStaticPriv) != KeySize || len(myStaticPub) != KeySize || len(theirStaticPub) != KeySize {
 		return nil, fmt.Errorf("ratchet: static keys must be %d bytes", KeySize)
 	}
-	rootKey, err := InitRootKey(myStaticPriv, myStaticPub, theirStaticPub)
+	rootKey, chainLowToHigh, chainHighToLow, err := InitSessionKeys(myStaticPriv, myStaticPub, theirStaticPub)
 	if err != nil {
 		return nil, err
 	}
@@ -193,12 +220,16 @@ func New(myStaticPriv, myStaticPub, theirStaticPub []byte) (*State, error) {
 		myStaticPub:    append([]byte(nil), myStaticPub...),
 		theirStaticPub: append([]byte(nil), theirStaticPub...),
 		rootKey:        rootKey,
+		ratchetPublic:  append([]byte(nil), myStaticPub...),
 		remoteRatchet:  append([]byte(nil), theirStaticPub...),
 	}
+	// Direction: the low side (initiator) sends on the low-to-high chain
+	// and receives on the high-to-low chain; the high side does the
+	// reverse. Both chains exist immediately, so either side may seal.
 	if s.role == RoleInitiator {
-		if err := s.bootstrapSending(); err != nil {
-			return nil, err
-		}
+		s.sendChainKey, s.recvChainKey = chainLowToHigh, chainHighToLow
+	} else {
+		s.sendChainKey, s.recvChainKey = chainHighToLow, chainLowToHigh
 	}
 	return s, nil
 }
@@ -232,10 +263,62 @@ func (s *State) RatchetPublic() []byte {
 	return append([]byte(nil), s.ratchetPublic...)
 }
 
-// InitializedForSending reports whether the sending chain exists. The
-// responder returns false until its first DH ratchet step.
+// InitializedForSending reports whether the sending chain exists. States
+// from New always have one — either side may seal the first message — so
+// this is false only for a hand-crafted zero value.
 func (s *State) InitializedForSending() bool {
 	return s.sendChainKey != nil
+}
+
+// ReceivedAny reports whether at least one message has been successfully
+// opened on this state.
+func (s *State) ReceivedAny() bool { return s.receivedAny }
+
+// RotateRatchet performs the single sender-initiated DH ratchet rotation of
+// the session: a fresh ephemeral key pair is ratcheted against the peer's
+// current ratchet public key (the peer's static public key before any
+// rotation), and the new sending chain is derived from the resulting secret.
+// The previous chain length is captured as PN so the receiver can still
+// collect keys of messages in flight on the old chain.
+//
+// It is a no-op unless all of the following hold:
+//
+//   - the state belongs to the low side (RoleInitiator): exactly one side
+//     rotates explicitly, so the mirrored receive step on the high side can
+//     never cross with a second rotation of its own;
+//   - at least one message has been received (receivedAny): the sender only
+//     switches its chain after the session is confirmed bidirectional by a
+//     real exchange. This keeps the mirror invariant exact for every
+//     interleaving — when the rotated message arrives, the receiver runs
+//     its ratchetStep static-private branch from the very same root key the
+//     rotation used (X25519 is commutative, so the derived chains match);
+//   - no ratchet step has run yet (ratchetPrivate empty): later rotations
+//     happen through the standard receive-triggered ratchetStep.
+//
+// The high side never calls this; it derives fresh chains when the rotated
+// message arrives (its ratchetStep takes the static-private DH branch).
+func (s *State) RotateRatchet() error {
+	if s.role != RoleInitiator || !s.receivedAny || len(s.ratchetPrivate) != 0 {
+		return nil
+	}
+	priv, pub, err := generateRatchetKey()
+	if err != nil {
+		return err
+	}
+	dhOut, err := x25519(priv, s.remoteRatchet)
+	if err != nil {
+		return err
+	}
+	// Capture the old chain length BEFORE sendNumber resets: it becomes the
+	// PN stamped into the headers of the new chain.
+	s.prevChainLen = s.sendNumber
+	s.rootKey, s.sendChainKey, err = kdfRatchet(s.rootKey, dhOut)
+	if err != nil {
+		return err
+	}
+	s.ratchetPrivate, s.ratchetPublic = priv, pub
+	s.sendNumber = 0
+	return nil
 }
 
 // SendNumber returns the next message number of the sending chain.
@@ -244,31 +327,6 @@ func (s *State) SendNumber() uint32 { return s.sendNumber }
 // RecvNumber returns the next expected message number of the receiving
 // chain.
 func (s *State) RecvNumber() uint32 { return s.recvNumber }
-
-// bootstrapSending establishes the first sending chain of the session
-// initiator: a fresh ephemeral key pair is ratcheted against the
-// responder's static public key. The root key advances exactly as it does
-// in a regular DH ratchet step, so the responder — which mirrors the same
-// DH with its static private key on the first received header — stays in
-// lockstep.
-func (s *State) bootstrapSending() error {
-	priv, pub, err := generateRatchetKey()
-	if err != nil {
-		return err
-	}
-	s.ratchetPrivate, s.ratchetPublic = priv, pub
-
-	dhOut, err := x25519(priv, s.theirStaticPub)
-	if err != nil {
-		return err
-	}
-	s.rootKey, s.sendChainKey, err = kdfRatchet(s.rootKey, dhOut)
-	if err != nil {
-		return err
-	}
-	s.sendNumber = 0
-	return nil
-}
 
 // associatedData builds the AEAD associated data: ctx || header ||
 // min(myStaticPub, theirStaticPub) || max(myStaticPub, theirStaticPub).

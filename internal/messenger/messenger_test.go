@@ -144,9 +144,10 @@ func setup(t *testing.T) (ctx context.Context, idA, idB *identity.Identity, dbA,
 }
 
 // aInitiates reports whether A owns the lexicographically smaller static
-// X25519 key and is therefore the ratchet initiator. Only the initiator has
-// a sending chain before the first message is received, so it must seal the
-// conversation's first message.
+// X25519 key and is therefore the ratchet initiator: the side that performs
+// the single sender-initiated ratchet rotation. Either side may seal the
+// first message; the role only fixes the direction of the pre-derived
+// chains.
 func aInitiates(idA, idB *identity.Identity) bool {
 	return ratchet.RoleForKeys(idA.X25519Public(), idB.X25519Public()) == ratchet.RoleInitiator
 }
@@ -206,13 +207,13 @@ func TestTwoWayExchange(t *testing.T) {
 	ctx, idA, idB, _, _, _, _, mA, mB, net := setup(t)
 	e := split(t, idA, idB, mA, mB, net)
 
-	// The initiator seals the first message; it bootstraps the receiver.
+	// Either side may seal the first message; here the initiator does.
 	if _, err := e.initM.Send(ctx, e.respID, "hello"); err != nil {
 		t.Fatalf("initiator send: %v", err)
 	}
 	deliverAll(t, ctx, net, e.initQueue, e.initID, e.respM)
 
-	// The responder now has a sending chain and replies.
+	// The responder replies on its own pre-derived chain.
 	if _, err := e.respM.Send(ctx, e.initID, "hi"); err != nil {
 		t.Fatalf("responder send: %v", err)
 	}
@@ -304,17 +305,141 @@ func TestReadReceiptMarksWholeConversationUpToTarget(t *testing.T) {
 	}
 }
 
-func TestResponderCannotSendBeforeFirstReceive(t *testing.T) {
-	ctx, idA, idB, _, _, _, _, mA, mB, _ := setup(t)
-	if aInitiates(idA, idB) {
-		// A is the initiator; B is the responder that tries to send first.
-		if _, err := mB.Send(ctx, idA.PeerID(), "too early"); err == nil {
-			t.Fatal("responder send succeeded before receiving anything")
+// TestEitherSideCanSendFirst is the regression test for the RoleResponder
+// first-message defect: before the symmetric bootstrap only the ratchet
+// initiator had a sending chain, and the responder failed until it received
+// a message. With both chains derived from the static keys at session
+// creation, the HIGH side may seal the very first message — even while the
+// initiator is offline — and the conversation continues in both directions.
+func TestEitherSideCanSendFirst(t *testing.T) {
+	ctx, idA, idB, _, _, _, _, mA, mB, net := setup(t)
+	e := split(t, idA, idB, mA, mB, net)
+
+	// The responder (larger static key) seals the first message while the
+	// initiator is offline.
+	if _, err := e.respM.Send(ctx, e.initID, "responder first"); err != nil {
+		t.Fatalf("responder send: %v", err)
+	}
+	deliverAll(t, ctx, net, e.respQueue, e.respID, e.initM)
+
+	// The initiator received it and keeps talking; the responder keeps
+	// talking too — no side is ever blocked.
+	if _, err := e.initM.Send(ctx, e.respID, "initiator reply"); err != nil {
+		t.Fatalf("initiator send: %v", err)
+	}
+	deliverAll(t, ctx, net, e.initQueue, e.initID, e.respM)
+	if _, err := e.respM.Send(ctx, e.initID, "responder again"); err != nil {
+		t.Fatalf("responder send 2: %v", err)
+	}
+	deliverAll(t, ctx, net, e.respQueue, e.respID, e.initM)
+
+	want := []string{"responder first", "initiator reply", "responder again"}
+	if got := historyBodies(t, e.initM, e.respID); !sameStrings(got, want) {
+		t.Errorf("initiator history = %v, want %v", got, want)
+	}
+	if got := historyBodies(t, e.respM, e.initID); !sameStrings(got, want) {
+		t.Errorf("responder history = %v, want %v", got, want)
+	}
+}
+
+// TestSimultaneousFirstSend covers the startup race the design must
+// survive: both nodes create their session and seal their first message
+// before either has received anything (both offline). The messages travel
+// on the two pre-derived chains, open without a ratchet step, and the
+// conversation continues through the sender-initiated rotation.
+func TestSimultaneousFirstSend(t *testing.T) {
+	ctx, idA, idB, _, _, _, _, mA, mB, net := setup(t)
+
+	// Both sides send first, with the peer unreachable.
+	if _, err := mA.Send(ctx, idB.PeerID(), "A first"); err != nil {
+		t.Fatalf("A send: %v", err)
+	}
+	if _, err := mB.Send(ctx, idA.PeerID(), "B first"); err != nil {
+		t.Fatalf("B send: %v", err)
+	}
+
+	// Now both come online; delivery order must not matter.
+	deliverAll(t, ctx, net, "B", idA.PeerID(), mB)
+	deliverAll(t, ctx, net, "A", idB.PeerID(), mA)
+
+	// A few alternating rounds exercise the post-rotation flow.
+	for i := 0; i < 3; i++ {
+		if _, err := mA.Send(ctx, idB.PeerID(), "A-round"); err != nil {
+			t.Fatalf("A send round %d: %v", i, err)
 		}
-	} else {
-		if _, err := mA.Send(ctx, idB.PeerID(), "too early"); err == nil {
-			t.Fatal("responder send succeeded before receiving anything")
+		deliverAll(t, ctx, net, "B", idA.PeerID(), mB)
+		if _, err := mB.Send(ctx, idA.PeerID(), "B-round"); err != nil {
+			t.Fatalf("B send round %d: %v", i, err)
 		}
+		deliverAll(t, ctx, net, "A", idB.PeerID(), mA)
+	}
+
+	// Each side holds the whole conversation: 2 first messages + 3×2.
+	if got := historyBodies(t, mA, idB.PeerID()); len(got) != 8 {
+		t.Errorf("A has %d messages, want 8: %v", len(got), got)
+	}
+	if got := historyBodies(t, mB, idA.PeerID()); len(got) != 8 {
+		t.Errorf("B has %d messages, want 8: %v", len(got), got)
+	}
+}
+
+// TestRotatedChainWithCrossedOldMessages is the regression test for the
+// rotation mirror under crossing traffic: the initiator sends two messages
+// on its initial chain, the responder sends one (answered with a delivery
+// ACK on the same initial chain), and the initiator's next send performs
+// the sender-initiated rotation with PN=3. If the rotated message arrives
+// BEFORE the three old-chain messages (crossed in flight), the receiver
+// must store exactly the old-chain keys its PN promises, open the late
+// messages through them, and keep the conversation going.
+func TestRotatedChainWithCrossedOldMessages(t *testing.T) {
+	ctx, idA, idB, _, _, _, _, mA, mB, net := setup(t)
+	e := split(t, idA, idB, mA, mB, net)
+
+	// The initiator sends two messages on its initial chain while the
+	// responder is offline; the responder sends its own first message.
+	if _, err := e.initM.Send(ctx, e.respID, "m0"); err != nil {
+		t.Fatalf("send m0: %v", err)
+	}
+	if _, err := e.initM.Send(ctx, e.respID, "m1"); err != nil {
+		t.Fatalf("send m1: %v", err)
+	}
+	if _, err := e.respM.Send(ctx, e.initID, "b0"); err != nil {
+		t.Fatalf("responder send: %v", err)
+	}
+
+	// The initiator receives the responder's message — the session is now
+	// confirmed bidirectional — and answers it with a delivery ACK on its
+	// initial chain (one more old-chain key in flight).
+	deliverAll(t, ctx, net, e.respQueue, e.respID, e.initM)
+
+	// The next send rotates: PN=3 covers m0, m1 and the ACK.
+	if _, err := e.initM.Send(ctx, e.respID, "m2"); err != nil {
+		t.Fatalf("send m2: %v", err)
+	}
+
+	// Crossed delivery: the responder takes the initiator's queue but
+	// delivers the ROTATED message first, then the three old-chain ones.
+	queued := net.take(e.initQueue)
+	if len(queued) != 4 {
+		t.Fatalf("queued %d envelopes, want 4 (m0, m1, ACK, m2)", len(queued))
+	}
+	for i := len(queued) - 1; i >= 0; i-- {
+		if err := e.respM.HandleEnvelope(ctx, e.initID, queued[i]); err != nil {
+			t.Fatalf("deliver crossed envelope %d: %v", i, err)
+		}
+	}
+
+	// The responder holds all three messages; the conversation continues.
+	if got := historyBodies(t, e.respM, e.initID); len(got) != 4 {
+		t.Fatalf("responder history = %v, want 4 messages", got)
+	}
+	if _, err := e.respM.Send(ctx, e.initID, "b1"); err != nil {
+		t.Fatalf("responder send b1: %v", err)
+	}
+	deliverAll(t, ctx, net, e.respQueue, e.respID, e.initM)
+	// The initiator holds its own m0, m1, m2 plus b0 and b1.
+	if got := historyBodies(t, e.initM, e.respID); len(got) != 5 {
+		t.Fatalf("initiator history = %v, want 5 messages", got)
 	}
 }
 
@@ -626,6 +751,18 @@ func sameBlobs(a, b [][]byte) bool {
 	}
 	for i := range a {
 		if !bytes.Equal(a[i], b[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func sameStrings(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
 			return false
 		}
 	}

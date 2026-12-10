@@ -82,15 +82,25 @@ func (m *Messenger) findConversationTx(ctx context.Context, tx *sql.Tx, peerID s
 // loadState returns the deserialized ratchet state of a conversation,
 // creating and persisting a fresh one when the conversation has none yet.
 // theirStaticPub is only used for creation; an existing state carries its
-// own endpoints and is never overwritten.
+// own endpoints and is never overwritten. A state in an unsupported or
+// corrupted serialization format (ratchet.ErrBadState) is recreated from
+// the deterministic key derivation — both sides re-bootstrap in lockstep,
+// so discarding local progress is safe.
 func (m *Messenger) loadState(ctx context.Context, tx *sql.Tx, convID int64, theirStaticPub []byte) (*ratchet.State, error) {
 	var blob []byte
 	err := tx.QueryRowContext(ctx,
 		`SELECT state FROM ratchet_states WHERE conversation_id = ?`, convID).Scan(&blob)
 	if err == nil {
-		return ratchet.UnmarshalState(blob)
-	}
-	if !errors.Is(err, sql.ErrNoRows) {
+		state, err := ratchet.UnmarshalState(blob)
+		if err == nil {
+			return state, nil
+		}
+		if !errors.Is(err, ratchet.ErrBadState) {
+			return nil, fmt.Errorf("messenger: load ratchet state: %w", err)
+		}
+		// Unsupported/corrupt format: recreate deterministically.
+		m.logger("ratchet state for conversation %d is not loadable (%v); re-bootstrapping", convID, err)
+	} else if !errors.Is(err, sql.ErrNoRows) {
 		return nil, fmt.Errorf("messenger: load ratchet state: %w", err)
 	}
 

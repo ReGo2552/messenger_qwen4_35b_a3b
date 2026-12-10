@@ -15,29 +15,39 @@ import (
 
 // Labels domain-separate every derived secret.
 var (
-	initInfo       = []byte("p2pchat ratchet init root v1")
-	rootInfo       = []byte("p2pchat ratchet root kdf v1")
-	messageKeyInfo = []byte("p2pchat ratchet message key v1")
-	chainStepInfo  = []byte("p2pchat ratchet chain step v1")
+	initInfo           = []byte("p2pchat ratchet init root v1")
+	chainLowToHighInfo = []byte("p2pchat ratchet chain low-to-high v1")
+	chainHighToLowInfo = []byte("p2pchat ratchet chain high-to-low v1")
+	rootInfo           = []byte("p2pchat ratchet root kdf v1")
+	messageKeyInfo     = []byte("p2pchat ratchet message key v1")
+	chainStepInfo      = []byte("p2pchat ratchet chain step v1")
 )
 
 // ErrInvalidKeySize reports a key of the wrong length.
 var ErrInvalidKeySize = errors.New("ratchet: invalid key size")
 
-// InitRootKey derives the initial root key shared by both conversation
-// parties. The input keying material is the X25519 ECDH secret between the
-// two static keys, which is identical on both sides (X25519 ECDH is
-// symmetric). The salt binds the derivation to the canonically ordered pair
-// of static public keys, so the result depends only on the keys and never
-// on who connects or sends first: simultaneous startup cannot race.
-func InitRootKey(myStaticPriv, myStaticPub, theirStaticPub []byte) ([]byte, error) {
+// InitSessionKeys derives the three initial session secrets shared by both
+// conversation parties: the root key and the two initial chain keys, one per
+// sending direction. The input keying material is the X25519 ECDH secret
+// between the two static keys, which is identical on both sides (X25519 ECDH
+// is symmetric); the salt binds the derivation to the canonically ordered
+// pair of static public keys. Each secret comes out of its own HKDF run with
+// a distinct domain label, so the result depends only on the keys and never
+// on who connects or sends first: simultaneous startup cannot race, and
+// either side may seal the first message.
+//
+// The direction labels are relative to the canonical key order: the party
+// owning the lexicographically smaller static public key ("low") sends on
+// chainLowToHigh and receives on chainHighToLow; the other party does the
+// reverse.
+func InitSessionKeys(myStaticPriv, myStaticPub, theirStaticPub []byte) (rootKey, chainLowToHigh, chainHighToLow []byte, err error) {
 	if len(myStaticPriv) != KeySize || len(myStaticPub) != KeySize || len(theirStaticPub) != KeySize {
-		return nil, ErrInvalidKeySize
+		return nil, nil, nil, ErrInvalidKeySize
 	}
 
 	secret, err := x25519(myStaticPriv, theirStaticPub)
 	if err != nil {
-		return nil, err
+		return nil, nil, nil, err
 	}
 
 	// Canonical salt: the two static public keys in sorted order, so both
@@ -46,17 +56,36 @@ func InitRootKey(myStaticPriv, myStaticPub, theirStaticPub []byte) ([]byte, erro
 	if bytes.Compare(myStaticPub, theirStaticPub) <= 0 {
 		lo, hi = myStaticPub, theirStaticPub
 	}
-	saltInput := make([]byte, 0, 3*KeySize)
+	saltInput := make([]byte, 0, 2*KeySize)
 	saltInput = append(saltInput, lo...)
 	saltInput = append(saltInput, hi...)
 	salt := sha256.Sum256(saltInput)
 
-	r := hkdf.New(sha256.New, secret, salt[:], initInfo)
-	rootKey := make([]byte, KeySize)
-	if _, err := readFull(r, rootKey); err != nil {
-		return nil, fmt.Errorf("ratchet: init HKDF: %w", err)
+	derive := func(info []byte) ([]byte, error) {
+		r := hkdf.New(sha256.New, secret, salt[:], info)
+		out := make([]byte, KeySize)
+		if _, err := readFull(r, out); err != nil {
+			return nil, fmt.Errorf("ratchet: init HKDF: %w", err)
+		}
+		return out, nil
 	}
-	return rootKey, nil
+	if rootKey, err = derive(initInfo); err != nil {
+		return nil, nil, nil, err
+	}
+	if chainLowToHigh, err = derive(chainLowToHighInfo); err != nil {
+		return nil, nil, nil, err
+	}
+	if chainHighToLow, err = derive(chainHighToLowInfo); err != nil {
+		return nil, nil, nil, err
+	}
+	return rootKey, chainLowToHigh, chainHighToLow, nil
+}
+
+// InitRootKey derives the initial root key shared by both conversation
+// parties (see InitSessionKeys for the full derivation).
+func InitRootKey(myStaticPriv, myStaticPub, theirStaticPub []byte) ([]byte, error) {
+	rootKey, _, _, err := InitSessionKeys(myStaticPriv, myStaticPub, theirStaticPub)
+	return rootKey, err
 }
 
 // kdfRatchet is the root key ratchet function: it advances the root key and

@@ -126,23 +126,16 @@ func TestInteractiveCLIFullFlow(t *testing.T) {
 		t.Fatalf("Init: %v", err)
 	}
 
-	// Load Alice's identity and generate a Bob identity that makes Alice
-	// the ratchet initiator (smaller static X25519 public key), so her
-	// first message can be sealed.
+	// Load Alice's identity and generate a Bob identity for the contact.
+	// Either side may seal the first message, so no key ordering is needed.
 	cfg, _ := Options{DataDir: dir}.config()
 	aliceID, err := loadIdentity(Options{DataDir: dir, ReadPassword: passwordFunc("pw")}, cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var bobID *identity.Identity
-	for {
-		bobID, err = identity.Generate()
-		if err != nil {
-			t.Fatal(err)
-		}
-		if bytes.Compare(aliceID.X25519Public(), bobID.X25519Public()) < 0 {
-			break
-		}
+	bobID, err := identity.Generate()
+	if err != nil {
+		t.Fatal(err)
 	}
 	invB, err := invite.Generate(bobID, "127.0.0.1:9999")
 	if err != nil {
