@@ -361,6 +361,16 @@ func (n *Node) supervise(ctx context.Context, c contacts.Contact) {
 			if ctx.Err() != nil {
 				return
 			}
+			if errors.Is(err, transport.ErrKeyMismatch) {
+				// The remote presented a static key that does not match the
+				// stored contact: a key substitution (MITM), not a transient
+				// failure. Retrying can never succeed and would only hammer a
+				// possibly hostile peer, so log the security event loudly and
+				// stop supervising this contact.
+				n.cfg.Logger("contact %s (%s): SECURITY: connect failed - possible key substitution (MITM); not retrying this contact: %v",
+					c.Alias, c.PeerID, err)
+				return
+			}
 			n.cfg.Logger("contact %s (%s): connect failed: %v; retrying in %s",
 				c.Alias, c.PeerID, err, backoff)
 			select {
@@ -373,6 +383,10 @@ func (n *Node) supervise(ctx context.Context, c contacts.Contact) {
 			}
 			continue
 		}
+
+		// The handshake succeeded: whatever went wrong before is behind us,
+		// so the next failure streak must start from the base backoff again.
+		backoff = n.cfg.InitialBackoff
 
 		n.cfg.Logger("contact %s (%s): connected to %s", c.Alias, c.PeerID, sess.RemoteAddr())
 		n.sessionStarted(sess)

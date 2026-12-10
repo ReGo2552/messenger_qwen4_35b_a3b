@@ -249,6 +249,60 @@ func TestTwoWayExchange(t *testing.T) {
 	}
 }
 
+// TestReadReceiptMarksWholeConversationUpToTarget is the regression test for
+// the bulk-read-receipt defect: a read receipt acknowledges everything the
+// peer received up to the message it references, but handleReadReceipt used
+// to flip only that one outbound row, leaving earlier sent messages stuck at
+// "delivered" forever. One receipt after a three-message conversation must
+// mark all three as read.
+func TestReadReceiptMarksWholeConversationUpToTarget(t *testing.T) {
+	ctx, idA, idB, _, _, _, _, mA, mB, net := setup(t)
+	e := split(t, idA, idB, mA, mB, net)
+
+	// The initiator sends three messages in a row; the responder receives
+	// them all and answers with delivery ACKs.
+	for _, body := range []string{"one", "two", "three"} {
+		if _, err := e.initM.Send(ctx, e.respID, body); err != nil {
+			t.Fatalf("send %q: %v", body, err)
+		}
+	}
+	deliverAll(t, ctx, net, e.initQueue, e.initID, e.respM)
+
+	// The conversation is open on screen: the responder marks it read,
+	// which sends ONE receipt referencing its latest inbound message. The
+	// ACKs and the receipt travel back together.
+	if err := e.respM.SendReadReceipt(ctx, e.initID); err != nil {
+		t.Fatalf("SendReadReceipt: %v", err)
+	}
+	deliverAll(t, ctx, net, e.respQueue, e.respID, e.initM)
+
+	// All three outbound messages are read — not just the referenced one.
+	got := statuses(t, e.initM, e.respID)
+	if len(got) != 3 {
+		t.Fatalf("initiator history has %d messages, want 3", len(got))
+	}
+	for i, st := range got {
+		if st != "read" {
+			t.Errorf("message %d status = %q, want %q (all: %v)", i+1, st, "read", got)
+		}
+	}
+
+	// The handler stays idempotent: a further receipt for the same
+	// conversation changes nothing and must not error.
+	if err := e.respM.SendReadReceipt(ctx, e.initID); err != nil {
+		t.Fatalf("SendReadReceipt (second): %v", err)
+	}
+	deliverAll(t, ctx, net, e.respQueue, e.respID, e.initM)
+	if got = statuses(t, e.initM, e.respID); len(got) != 3 {
+		t.Fatalf("initiator history has %d messages, want 3", len(got))
+	}
+	for i, st := range got {
+		if st != "read" {
+			t.Errorf("after the second receipt, message %d status = %q, want %q", i+1, st, "read")
+		}
+	}
+}
+
 func TestResponderCannotSendBeforeFirstReceive(t *testing.T) {
 	ctx, idA, idB, _, _, _, _, mA, mB, _ := setup(t)
 	if aInitiates(idA, idB) {

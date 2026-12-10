@@ -575,18 +575,32 @@ function markDelivered(peer, msgId) {
   }
 }
 
-// markReadByPeer flips one of our bubbles to read after the peer's read
-// receipt arrives. The receipt's msg_id is the wire id of that bubble.
+// markReadByPeer flips our bubbles to read after the peer's read receipt
+// arrives. The receipt's msg_id is the wire id of the peer's latest message;
+// everything we sent up to that bubble is read too, so every from-me bubble
+// up to and including the target (in DOM order) is flipped. Bubbles after
+// the target were sent after the receipt's snapshot and stay untouched; if
+// the target is not in the open chat nothing is flipped.
 function markReadByPeer(peer, msgId) {
   if (!peer || !msgId || peer !== state.activePeer) return;
+  let target = null;
   for (const node of $("messages").children) {
     if (node.dataset && node.dataset.msgId === msgId) {
+      target = node;
+      break;
+    }
+  }
+  if (!target) return;
+  for (const node of $("messages").children) {
+    if (node.classList && node.classList.contains("from-me")) {
       const st = node.querySelector(".status");
+      // Never downgrade: a later receipt must not flip read back.
       if (st && st.dataset.status !== "read") {
         st.textContent = "прочитано";
         st.dataset.status = "read";
       }
     }
+    if (node === target) break;
   }
 }
 

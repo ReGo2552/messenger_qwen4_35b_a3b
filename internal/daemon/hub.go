@@ -149,7 +149,15 @@ func (h *hub) serveWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	c := &wsClient{conn: conn, send: make(chan Event, 64)}
-	h.register <- c
+	// The hub may stop at any moment: every send into it must give up when
+	// stopCh closes, otherwise this handler (and its drain goroutine) would
+	// block forever once run() has exited.
+	select {
+	case h.register <- c:
+	case <-h.stopCh:
+		_ = conn.Close(websocket.StatusGoingAway, "daemon stopping")
+		return
+	}
 
 	// Drain inbound frames so client closes are detected promptly; the
 	// local API is push-only.
@@ -159,7 +167,10 @@ func (h *hub) serveWS(w http.ResponseWriter, r *http.Request) {
 				break
 			}
 		}
-		h.unregister <- c
+		select {
+		case h.unregister <- c:
+		case <-h.stopCh:
+		}
 	}()
 
 	for {
@@ -176,7 +187,10 @@ func (h *hub) serveWS(w http.ResponseWriter, r *http.Request) {
 			}
 			cancel()
 			if merr != nil {
-				h.unregister <- c
+				select {
+				case h.unregister <- c:
+				case <-h.stopCh:
+				}
 				_ = conn.Close(websocket.StatusInternalError, "write failed")
 				return
 			}
@@ -184,7 +198,10 @@ func (h *hub) serveWS(w http.ResponseWriter, r *http.Request) {
 			_ = conn.Close(websocket.StatusGoingAway, "daemon stopping")
 			return
 		case <-r.Context().Done():
-			h.unregister <- c
+			select {
+			case h.unregister <- c:
+			case <-h.stopCh:
+			}
 			_ = conn.Close(websocket.StatusNormalClosure, "client gone")
 			return
 		}

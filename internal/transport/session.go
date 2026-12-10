@@ -322,7 +322,9 @@ func (s *Session) Recv() ([]byte, error) {
 		if len(plain) == 2 && plain[0] == ctrlByte {
 			switch plain[1] {
 			case ctrlPing:
-				if err := s.Ping(); err != nil {
+				// Answer with a pong, not another ping: replying with a
+				// ping would start an endless ping/pong storm.
+				if err := s.writeEncrypted([]byte{ctrlByte, ctrlPong}); err != nil {
 					return nil, err
 				}
 			case ctrlPong:

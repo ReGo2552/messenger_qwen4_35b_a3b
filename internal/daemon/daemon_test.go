@@ -5,7 +5,11 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
@@ -421,5 +425,114 @@ func TestEndToEndViaAPI(t *testing.T) {
 	h2 := decode[histOut](t, apiGet(t, senderSrv, "/api/v1/history?peer="+receiverName, nil))
 	if len(h2.Messages) != 1 || h2.Messages[0].Status != "delivered" {
 		t.Fatalf("sender history: %+v", h2.Messages)
+	}
+}
+
+// TestHubStopsSafelyWithActiveClients is the regression test for the hub
+// deadlock defect: serveWS used to send into h.register / h.unregister with
+// bare channel sends, so any such send racing a hub stop blocked forever —
+// leaking goroutines and stalling shutdown. Every send now gives up on
+// stopCh. Part 1 checks that an active client's cleanup does not leave a
+// blocked unregister send behind; part 2 checks that a client connecting
+// after the hub stopped is closed promptly instead of blocking on register.
+func TestHubStopsSafelyWithActiveClients(t *testing.T) {
+	// Part 1: a registered client when the hub stops.
+	h := newHub(nil)
+	go h.run()
+	ts := httptest.NewServer(http.HandlerFunc(h.serveWS))
+	defer ts.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	conn, _, err := websocket.Dial(ctx, "ws://"+ts.Listener.Addr().String()+"/", nil)
+	if err != nil {
+		t.Fatalf("ws dial: %v", err)
+	}
+
+	// Wait until the hub registered the client, then prove the event path
+	// works with a broadcast probe.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		h.mu.Lock()
+		n := len(h.clients)
+		h.mu.Unlock()
+		if n == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for the hub to register the client")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	h.broadcast(Event{Type: EventTyping, PeerID: "probe"})
+	if _, _, err := conn.Read(ctx); err != nil {
+		t.Fatalf("read probe event: %v", err)
+	}
+
+	h.stop()
+	// Let run() exit before the connection dies, so any unregister send
+	// afterwards has no receiver left.
+	time.Sleep(100 * time.Millisecond)
+	// Kill the client side of the connection abruptly (no close
+	// handshake): the server's drain goroutine Read fails immediately and
+	// reaches its cleanup send. With the old bare-send bug that send parks
+	// forever on the dead hub; with the stop-safe select it gives up on
+	// stopCh within microseconds. Waiting for the hub's own close handshake
+	// instead would take seconds: the client never echoes the close frame,
+	// so the server-side Close blocks on its 5s handshake timeout and the
+	// drain goroutine would not reach its send in time.
+	_ = conn.CloseNow()
+	time.Sleep(400 * time.Millisecond)
+	select {
+	case <-h.unregister:
+		t.Fatal("unregister send leaked after hub stop: drain goroutine blocked forever")
+	default:
+	}
+
+	// Part 2: a client connecting after the hub stopped must be closed
+	// promptly, not blocked forever on h.register. A manual server is used
+	// because its listener can be torn down without waiting for the stuck
+	// handler of the old buggy code (httptest.Server.Close would hang).
+	h2 := newHub(nil)
+	go h2.run()
+	h2.stop()
+	// Give run() time to exit so the register channel has no reader left.
+	time.Sleep(100 * time.Millisecond)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+	srv := &http.Server{Handler: http.HandlerFunc(h2.serveWS)}
+	go func() { _ = srv.Serve(ln) }()
+
+	done := make(chan error, 1)
+	go func() {
+		cctx, ccancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer ccancel()
+		c2, _, err := websocket.Dial(cctx, "ws://"+ln.Addr().String()+"/", nil)
+		if err != nil {
+			done <- nil // A rejected dial is an acceptable outcome.
+			return
+		}
+		_, _, rerr := c2.Read(cctx)
+		if rerr == nil {
+			done <- errors.New("connection still open after hub stop")
+			return
+		}
+		var closeErr websocket.CloseError
+		if !errors.As(rerr, &closeErr) {
+			done <- fmt.Errorf("want a close frame from the server, got: %v", rerr)
+			return
+		}
+		done <- nil
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out: WS client blocked on a stopped hub")
 	}
 }

@@ -166,6 +166,77 @@ func TestPingPongIsTransparent(t *testing.T) {
 	}
 }
 
+// TestRecvAnswersPingWithPongNotPing is the regression test for the ping
+// loop defect: Recv used to answer an incoming ctrlPing with another ping,
+// which turned a single Ping into an endless ping storm when both peers ran
+// Recv. The fix answers with a pong. Here both sessions run their Recv loop
+// concurrently; after one Ping there must be exactly one round trip and the
+// next application message must arrive unblocked on both sides.
+func TestRecvAnswersPingWithPongNotPing(t *testing.T) {
+	client, server, _ := newPair(t)
+
+	recv := func(s *Session, out chan []byte) {
+		go func() {
+			for {
+				p, err := s.Recv()
+				if err != nil {
+					close(out)
+					return
+				}
+				out <- p
+			}
+		}()
+	}
+	recv(client, make(chan []byte))
+	serverGot := make(chan []byte, 8)
+	recv(server, serverGot)
+
+	if err := client.Ping(); err != nil {
+		t.Fatalf("client.Ping: %v", err)
+	}
+
+	// The pong must surface on the server side only as consumed control
+	// traffic; the very next thing server.Recv returns is the app message.
+	// With the old ping-loop bug, the two Recv loops would keep answering
+	// each other forever and this read would block or see a storm.
+	if err := client.Send([]byte("after-ping")); err != nil {
+		t.Fatalf("client.Send: %v", err)
+	}
+	select {
+	case got := <-serverGot:
+		if string(got) != "after-ping" {
+			t.Fatalf("server got %q, want after-ping", got)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("server did not receive the app message: ping likely looping")
+	}
+
+	// Exactly one round trip: the reverse direction must be quiet — no
+	// leftover pings or pongs surface as application payloads, and the
+	// server's reply still arrives.
+	if err := server.Send([]byte("reply")); err != nil {
+		t.Fatalf("server.Send: %v", err)
+	}
+	select {
+	case got := <-serverGot:
+		t.Fatalf("server received unexpected payload %q (ping loop?)", got)
+	case <-time.After(200 * time.Millisecond):
+	}
+	if err := client.Send([]byte("more")); err != nil {
+		t.Fatalf("client.Send: %v", err)
+	}
+	// Drain: the client must still be able to deliver app messages after
+	// the ping round trip.
+	select {
+	case got, ok := <-serverGot:
+		if !ok || string(got) != "more" {
+			t.Fatalf("server got %q (ok=%v), want more", got, ok)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("server did not receive 'more'")
+	}
+}
+
 func TestDialRejectsKeyMismatch(t *testing.T) {
 	idB := testIdentity(t)
 	ln, err := net.Listen("tcp", "127.0.0.1:0")

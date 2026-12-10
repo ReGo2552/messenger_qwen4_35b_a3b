@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"net"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -51,6 +52,41 @@ func (l *logCapture) String() string {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return strings.Join(l.lines, "\n")
+}
+
+// count returns how many lines have been logged so far; it lets a test mark
+// a position and only inspect lines logged after it.
+func (l *logCapture) count() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return len(l.lines)
+}
+
+// firstSince returns the first line logged from position idx on that
+// contains substr, or "" if there is none.
+func (l *logCapture) firstSince(idx int, substr string) string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for _, line := range l.lines[idx:] {
+		if strings.Contains(line, substr) {
+			return line
+		}
+	}
+	return ""
+}
+
+// countSince returns how many lines logged from position idx on contain
+// substr.
+func (l *logCapture) countSince(idx int, substr string) int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	n := 0
+	for _, line := range l.lines[idx:] {
+		if strings.Contains(line, substr) {
+			n++
+		}
+	}
+	return n
 }
 
 func newTestIdentity(t *testing.T) *identity.Identity {
@@ -261,6 +297,171 @@ func TestMITMKeySubstitutionRejected(t *testing.T) {
 	}
 	if !logsVictim.contains("connect failed") || !logsVictim.contains("possible key substitution") {
 		t.Errorf("expected a key-mismatch log, got:\n%s", logsVictim.String())
+	}
+}
+
+// TestSupervisorStopsReconnectingOnKeyMismatch is the regression test for the
+// endless-retry defect: a key mismatch is a security event, not a transient
+// failure, so the supervisor must log it and STOP reconnecting instead of
+// retrying forever with backoff.
+func TestSupervisorStopsReconnectingOnKeyMismatch(t *testing.T) {
+	// The supervisor only dials contacts whose PeerID is greater than its
+	// own, so generate identities until the victim is the lower PeerID and
+	// therefore the initiator of the (doomed) connection.
+	var idVictim, idBob *identity.Identity
+	for {
+		v, b := newTestIdentity(t), newTestIdentity(t)
+		if v.PeerID() < b.PeerID() {
+			idVictim, idBob = v, b
+			break
+		}
+	}
+	idAttacker := newTestIdentity(t)
+	dbVictim := newTestDB(t)
+	dbBob := newTestDB(t)
+	logsVictim := &logCapture{}
+	logsBob := &logCapture{}
+
+	nodeBob, err := New(testNodeConfig(t, idBob, dbBob, "127.0.0.1:0", logsBob))
+	if err != nil {
+		t.Fatalf("New Bob: %v", err)
+	}
+	if err := nodeBob.Start(); err != nil {
+		t.Fatalf("Start Bob: %v", err)
+	}
+	defer nodeBob.Stop()
+
+	// The victim's contact for Bob carries the attacker's keys (simulated
+	// storage tampering; the invite signature check is bypassed on purpose).
+	if _, err := dbVictim.ExecContext(context.Background(),
+		`INSERT INTO contacts (peer_id, alias, addr, ed25519_pub, x25519_pub, verified)
+		 VALUES (?, ?, ?, ?, ?, 0)`,
+		idBob.PeerID(), "bob", nodeBob.Addr(),
+		idAttacker.Ed25519Public(), idAttacker.X25519Public()); err != nil {
+		t.Fatalf("insert tampered contact: %v", err)
+	}
+
+	nodeVictim, err := New(testNodeConfig(t, idVictim, dbVictim, "127.0.0.1:0", logsVictim))
+	if err != nil {
+		t.Fatalf("New victim: %v", err)
+	}
+	if err := nodeVictim.Start(); err != nil {
+		t.Fatalf("Start victim: %v", err)
+	}
+	defer nodeVictim.Stop()
+
+	// The failed handshake must be logged as an explicit security event.
+	waitFor(t, 10*time.Second, "key-mismatch security log", func() bool {
+		return logsVictim.contains("SECURITY") &&
+			logsVictim.contains("connect failed") &&
+			logsVictim.contains("possible key substitution")
+	})
+	if nodeVictim.IsOnline(idBob.PeerID()) {
+		t.Fatal("victim connected despite key substitution (MITM not detected)")
+	}
+
+	// With the old bug the supervisor kept dialing every backoff interval
+	// (50-200ms in this config), so more failures would pile up. After the
+	// fix exactly one failure is logged and the supervisor exits.
+	mark := logsVictim.count()
+	time.Sleep(750 * time.Millisecond)
+	if n := logsVictim.countSince(mark, "connect failed"); n != 0 {
+		t.Fatalf("supervisor kept reconnecting after key mismatch (%d more failures):\n%s",
+			n, logsVictim.String())
+	}
+}
+
+// TestSupervisorBackoffResetsAfterSuccess is the regression test for the
+// backoff defect: the reconnect backoff grew monotonically and was never
+// reset after a successful connection, so a failure streak after a long
+// healthy session resumed at the stale (capped) delay instead of the base
+// backoff.
+func TestSupervisorBackoffResetsAfterSuccess(t *testing.T) {
+	// The supervisor only dials contacts whose PeerID is greater than its
+	// own, so generate identities until A is the dialer.
+	var idA, idB *identity.Identity
+	for {
+		a, b := newTestIdentity(t), newTestIdentity(t)
+		if a.PeerID() < b.PeerID() {
+			idA, idB = a, b
+			break
+		}
+	}
+	dbA := newTestDB(t)
+	dbB := newTestDB(t)
+	logsA := &logCapture{}
+	logsB := &logCapture{}
+
+	// Reserve an address for Bob and release it again: the supervisor's
+	// first dial attempts hit a dead port, so the backoff grows to its cap.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("reserve addr: %v", err)
+	}
+	bobAddr := ln.Addr().String()
+	if err := ln.Close(); err != nil {
+		t.Fatalf("release addr: %v", err)
+	}
+
+	// Bob's contact in A's DB points at the reserved (dead) address with
+	// Bob's real keys.
+	if _, err := dbA.ExecContext(context.Background(),
+		`INSERT INTO contacts (peer_id, alias, addr, ed25519_pub, x25519_pub, verified)
+		 VALUES (?, ?, ?, ?, ?, 1)`,
+		idB.PeerID(), "bob", bobAddr, idB.Ed25519Public(), idB.X25519Public()); err != nil {
+		t.Fatalf("insert contact: %v", err)
+	}
+
+	nodeA, err := New(testNodeConfig(t, idA, dbA, "127.0.0.1:0", logsA))
+	if err != nil {
+		t.Fatalf("New A: %v", err)
+	}
+	if err := nodeA.Start(); err != nil {
+		t.Fatalf("Start A: %v", err)
+	}
+	defer nodeA.Stop()
+
+	// Bob must know A as well, or he would reject A's inbound session at
+	// the key lookup. (Bob never dials A: A owns the lower PeerID.)
+	if _, err := dbB.ExecContext(context.Background(),
+		`INSERT INTO contacts (peer_id, alias, addr, ed25519_pub, x25519_pub, verified)
+		 VALUES (?, ?, ?, ?, ?, 1)`,
+		idA.PeerID(), "alice", nodeA.Addr(), idA.Ed25519Public(), idA.X25519Public()); err != nil {
+		t.Fatalf("insert contact on B: %v", err)
+	}
+
+	// With InitialBackoff=50ms and MaxBackoff=200ms the third failed dial
+	// logs the capped delay; that proves the backoff grew past the base.
+	waitFor(t, 10*time.Second, "backoff reaches the cap", func() bool {
+		return logsA.contains("retrying in 200ms")
+	})
+
+	// Bob comes up on the reserved address: the supervisor connects, so the
+	// next failure streak must start from the base backoff again.
+	nodeB, err := New(testNodeConfig(t, idB, dbB, bobAddr, logsB))
+	if err != nil {
+		t.Fatalf("New B: %v", err)
+	}
+	if err := nodeB.Start(); err != nil {
+		t.Fatalf("Start B: %v", err)
+	}
+	defer nodeB.Stop()
+	waitFor(t, 10*time.Second, "A connects to B", func() bool {
+		return nodeA.IsOnline(idB.PeerID())
+	})
+
+	// Take Bob down again. The supervisor reconnects InitialBackoff after
+	// the drop; the FIRST failed dial must log the reset base backoff
+	// (50ms), not the stale capped value (200ms) from the earlier streak.
+	mark := logsA.count()
+	if err := nodeB.Stop(); err != nil {
+		t.Fatalf("Stop B: %v", err)
+	}
+	waitFor(t, 10*time.Second, "reconnect attempt after the drop", func() bool {
+		return logsA.countSince(mark, "connect failed") > 0
+	})
+	if line := logsA.firstSince(mark, "connect failed"); !strings.Contains(line, "retrying in 50ms") {
+		t.Errorf("first reconnect after a successful session used a stale backoff: %q", line)
 	}
 }
 

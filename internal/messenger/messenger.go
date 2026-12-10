@@ -242,8 +242,8 @@ func (m *Messenger) SendTyping(ctx context.Context, peerID string) error {
 
 // SendReadReceipt tells peerID that the local user has read their messages
 // up to and including the peer's latest inbound message. The receipt carries
-// that message's wire id so the peer can flip exactly the matching outbound
-// message to read. Like typing it is best-effort: when there is no inbound
+// that message's wire id so the peer can flip every outbound message up to
+// that point to read. Like typing it is best-effort: when there is no inbound
 // message to acknowledge or no sending chain yet, nothing is sent.
 func (m *Messenger) SendReadReceipt(ctx context.Context, peerID string) error {
 	contact, err := contacts.GetByPeerID(ctx, m.db, peerID)
@@ -346,9 +346,12 @@ func (m *Messenger) handleTyping(ctx context.Context, peerID string, env Envelop
 	return nil
 }
 
-// handleReadReceipt marks the outbound message the peer read as read and
-// notifies the observer. The receipt's MsgID is the wire id of one of our
-// sent messages; unknown ids are ignored, which makes the handler idempotent.
+// handleReadReceipt marks every outbound message the peer has read as read
+// and notifies the observer. A receipt acknowledges the whole conversation up
+// to the message it references: the peer marks everything it received as read
+// and sends one receipt for its latest inbound message, so ALL outbound rows
+// up to and including the referenced wire id flip to read, not just that one.
+// Unknown ids are ignored, which makes the handler idempotent.
 func (m *Messenger) handleReadReceipt(ctx context.Context, peerID string, env Envelope) error {
 	contact, err := contacts.GetByPeerID(ctx, m.db, peerID)
 	if err != nil {
@@ -375,9 +378,15 @@ func (m *Messenger) handleReadReceipt(ctx context.Context, peerID string, env En
 	if err := m.saveState(ctx, tx, convID, state); err != nil {
 		return err
 	}
+	// Bulk update: every outbound row at or before the referenced message
+	// (row ids increase with send order). If the referenced wire id is
+	// unknown the subquery yields NULL and nothing is marked.
 	res, err := tx.ExecContext(ctx,
 		`UPDATE messages SET status = 'read'
-		 WHERE msg_id = ? AND is_from_me = 1 AND status <> 'read'`, env.MsgID)
+		 WHERE conversation_id = ? AND is_from_me = 1 AND status <> 'read'
+		   AND id <= (SELECT id FROM messages
+		              WHERE conversation_id = ? AND msg_id = ? AND is_from_me = 1)`,
+		convID, convID, env.MsgID)
 	if err != nil {
 		return fmt.Errorf("messenger: mark read by peer: %w", err)
 	}
