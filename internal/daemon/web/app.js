@@ -9,6 +9,12 @@
 
 const $ = (id) => document.getElementById(id);
 
+// Typing indicator timing. Outgoing signals are throttled (the peer only
+// needs a few per burst), the incoming "печатает" hint expires after a few
+// seconds so a lost signal cannot stick forever.
+const TYPING_SEND_MIN_INTERVAL = 2500;
+const TYPING_SHOW_MS = 4000;
+
 const state = {
   token: "",
   peerId: "",
@@ -20,6 +26,9 @@ const state = {
   seenMsgIds: new Set(), // wire msg ids already rendered in the open chat
   historyLoading: false,
   historyDirty: false,
+  typingUntil: 0,    // while Date.now() < typingUntil the active peer is typing
+  lastTypingSent: 0, // ms timestamp of the last outgoing typing signal
+  typingTimer: 0,
 };
 
 // --- tiny DOM helpers --------------------------------------------------------
@@ -229,6 +238,8 @@ async function openChat(peer) {
   state.activePeer = peer;
   state.seenMsgIds = new Set();
   state.historyDirty = false;
+  state.typingUntil = 0;
+  clearTimeout(state.typingTimer);
   document.body.dataset.view = "chat";
   renderContacts();
 
@@ -248,14 +259,19 @@ async function openChat(peer) {
 
 function updateChatSub() {
   const c = contactByPeer(state.activePeer);
+  const sub = $("chat-sub");
+  const typing = state.typingUntil > Date.now();
+  sub.classList.toggle("typing", typing);
   if (!c) {
-    $("chat-sub").textContent = state.activePeer;
+    sub.textContent = state.activePeer;
     return;
   }
-  const parts = [c.online ? "в сети" : "не в сети"];
+  const parts = [];
+  if (typing) parts.push("печатает");
+  else parts.push(c.online ? "в сети" : "не в сети");
   if (c.verified) parts.push("сверен");
   parts.push(c.peer_id);
-  $("chat-sub").textContent = parts.join(", ");
+  sub.textContent = parts.join(", ");
 }
 
 async function markRead(peer) {
@@ -314,9 +330,10 @@ function messageEl(m) {
   const meta = el("div", "meta");
   meta.appendChild(el("span", "time", formatTime(m.created_at)));
   if (m.from_me) {
-    const delivered = m.status === "delivered";
-    const st = el("span", "status", delivered ? "доставлено" : "ожидает");
-    st.dataset.status = delivered ? "delivered" : "pending";
+    const delivered = m.status === "delivered" || m.status === "read";
+    const read = m.status === "read";
+    const st = el("span", "status", read ? "прочитано" : delivered ? "доставлено" : "ожидает");
+    st.dataset.status = read ? "read" : delivered ? "delivered" : "pending";
     meta.appendChild(st);
   }
   wrap.appendChild(meta);
@@ -403,7 +420,21 @@ $("msg-input").addEventListener("keydown", (e) => {
   }
 });
 
-$("msg-input").addEventListener("input", autoResize);
+$("msg-input").addEventListener("input", () => {
+  autoResize();
+  maybeSendTyping();
+});
+
+// maybeSendTyping emits a typing signal at most once per TYPING_SEND_MIN_INTERVAL
+// while the composer holds text. The signal is fire-and-forget: the peer only
+// needs periodic pings to show "печатает", failures are ignored.
+function maybeSendTyping() {
+  if (!state.activePeer || !$("msg-input").value) return;
+  const now = Date.now();
+  if (now - state.lastTypingSent < TYPING_SEND_MIN_INTERVAL) return;
+  state.lastTypingSent = now;
+  api("/api/v1/typing", { peer: state.activePeer }).catch(() => {});
+}
 
 $("btn-back").addEventListener("click", () => {
   document.body.dataset.view = "list";
@@ -495,6 +526,12 @@ function handleEvent(ev) {
     case "delivered":
       markDelivered(ev.peer_id, ev.msg_id);
       break;
+    case "read":
+      markReadByPeer(ev.peer_id, ev.msg_id);
+      break;
+    case "typing":
+      showTyping(ev.peer_id);
+      break;
     case "presence": {
       const c = contactByPeer(ev.peer_id);
       if (c) {
@@ -529,12 +566,42 @@ function markDelivered(peer, msgId) {
   for (const node of $("messages").children) {
     if (node.dataset && node.dataset.msgId === msgId) {
       const st = node.querySelector(".status");
-      if (st) {
+      // Never downgrade: a re-sent ACK must not flip read back to delivered.
+      if (st && st.dataset.status === "pending") {
         st.textContent = "доставлено";
         st.dataset.status = "delivered";
       }
     }
   }
+}
+
+// markReadByPeer flips one of our bubbles to read after the peer's read
+// receipt arrives. The receipt's msg_id is the wire id of that bubble.
+function markReadByPeer(peer, msgId) {
+  if (!peer || !msgId || peer !== state.activePeer) return;
+  for (const node of $("messages").children) {
+    if (node.dataset && node.dataset.msgId === msgId) {
+      const st = node.querySelector(".status");
+      if (st && st.dataset.status !== "read") {
+        st.textContent = "прочитано";
+        st.dataset.status = "read";
+      }
+    }
+  }
+}
+
+// showTyping shows "печатает" under the chat title for TYPING_SHOW_MS after a
+// typing signal from the active peer. Signals are ephemeral, so a missed one
+// simply lets the hint expire.
+function showTyping(peer) {
+  if (!peer || peer !== state.activePeer) return;
+  state.typingUntil = Date.now() + TYPING_SHOW_MS;
+  updateChatSub();
+  clearTimeout(state.typingTimer);
+  state.typingTimer = setTimeout(() => {
+    state.typingUntil = 0;
+    if (peer === state.activePeer) updateChatSub();
+  }, TYPING_SHOW_MS);
 }
 
 // --- modals ------------------------------------------------------------------------------

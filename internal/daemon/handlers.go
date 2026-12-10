@@ -30,6 +30,7 @@ func (s *Server) routes() *http.ServeMux {
 	mux.HandleFunc("GET /api/v1/history", s.authed(s.handleHistory))
 	mux.HandleFunc("POST /api/v1/messages", s.authed(s.handleSendMessage))
 	mux.HandleFunc("POST /api/v1/read", s.authed(s.handleMarkRead))
+	mux.HandleFunc("POST /api/v1/typing", s.authed(s.handleSendTyping))
 	mux.HandleFunc("GET /api/v1/safety", s.authed(s.handleSafety))
 	mux.HandleFunc("POST /api/v1/verify", s.authed(s.handleVerify))
 	mux.HandleFunc("GET /api/v1/invite", s.authed(s.handleInvite))
@@ -108,7 +109,9 @@ type sendMessageReq struct {
 	Body string `json:"body"`
 }
 
-type markReadReq struct {
+// peerReq names a conversation partner (PeerID or alias). It backs the
+// endpoints whose only input is the peer: /read and /typing.
+type peerReq struct {
 	Peer string `json:"peer"`
 }
 
@@ -246,9 +249,12 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// handleMarkRead clears the unread counter of one conversation.
+// handleMarkRead clears the unread counter of one conversation. When new
+// inbound messages were actually marked, a read receipt is sent back over
+// the ratchet session (best effort) so the peer can flip their outbound
+// messages to read.
 func (s *Server) handleMarkRead(w http.ResponseWriter, r *http.Request) {
-	var req markReadReq
+	var req peerReq
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid JSON body: "+err.Error())
 		return
@@ -263,7 +269,32 @@ func (s *Server) handleMarkRead(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	if n > 0 {
+		if err := s.msg.SendReadReceipt(r.Context(), peer); err != nil {
+			s.logger("read receipt to %s not sent: %v", peer, err)
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"peer_id": peer, "marked": n})
+}
+
+// handleSendTyping forwards an ephemeral typing indicator to a peer. The
+// request body names the peer; nothing is stored or queued on this node.
+func (s *Server) handleSendTyping(w http.ResponseWriter, r *http.Request) {
+	var req peerReq
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON body: "+err.Error())
+		return
+	}
+	peer, err := s.resolvePeer(r, req.Peer)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, err.Error())
+		return
+	}
+	if err := s.msg.SendTyping(r.Context(), peer); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusAccepted, map[string]string{"peer_id": peer})
 }
 
 // handleInvite returns a fresh invite string for this node, signed with the

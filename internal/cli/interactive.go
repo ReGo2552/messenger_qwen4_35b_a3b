@@ -456,6 +456,8 @@ func (t *interactive) printEvent(ev daemon.Event) {
 		t.printf("\n📨 %s: %s", name, ev.Body)
 	case daemon.EventDelivered:
 		t.printf("✓ delivered to %s", name)
+	case daemon.EventRead:
+		t.printf("✓ %s read your message", name)
 	case daemon.EventPresence:
 		state := "offline"
 		if ev.Online {

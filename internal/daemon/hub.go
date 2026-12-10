@@ -16,6 +16,10 @@ const (
 	EventMessage = "message"
 	// EventDelivered confirms that one of our messages was delivered.
 	EventDelivered = "delivered"
+	// EventTyping reports that a contact is composing a message.
+	EventTyping = "typing"
+	// EventRead confirms that a contact read one of our messages.
+	EventRead = "read"
 	// EventPresence reports a contact going online or offline.
 	EventPresence = "presence"
 	// EventContact reports a contact list change (added or verified).

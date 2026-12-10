@@ -35,6 +35,16 @@ const (
 	// TypeDeliveryAck marks a delivery acknowledgment; its MsgID is the
 	// wire id of the message being acknowledged.
 	TypeDeliveryAck uint8 = 0x02
+
+	// TypeTyping marks an ephemeral typing indicator. The payload is empty
+	// and the MsgID is a fresh random value: the signal is neither
+	// correlated nor deduplicated nor persisted.
+	TypeTyping uint8 = 0x03
+
+	// TypeReadReceipt marks a read receipt; its MsgID is the wire id of
+	// the latest inbound message the sender has read, so the receiver can
+	// flip exactly that outbound message to read.
+	TypeReadReceipt uint8 = 0x04
 )
 
 // msgIDSize is the size of the wire message identifier.

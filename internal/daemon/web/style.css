@@ -395,6 +395,8 @@ label {
   white-space: nowrap;
 }
 
+.sub.typing { color: var(--accent); }
+
 .messages {
   flex: 1;
   overflow-y: auto;
@@ -437,6 +439,7 @@ label {
 }
 
 .status[data-status="delivered"] { color: var(--ok); }
+.status[data-status="read"] { color: var(--ok); }
 
 .msg-loading {
   color: var(--text-dim);

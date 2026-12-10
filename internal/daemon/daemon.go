@@ -227,6 +227,25 @@ func (s *Server) OnMessageDelivered(peerID string, msgID []byte) {
 	})
 }
 
+func (s *Server) OnTyping(peerID string) {
+	s.hub.broadcast(Event{
+		Type:   EventTyping,
+		PeerID: peerID,
+		Alias:  s.aliasOf(peerID),
+		Time:   time.Now().UTC().Format(time.RFC3339),
+	})
+}
+
+func (s *Server) OnRead(peerID string, msgID []byte) {
+	s.hub.broadcast(Event{
+		Type:   EventRead,
+		PeerID: peerID,
+		Alias:  s.aliasOf(peerID),
+		MsgID:  hex.EncodeToString(msgID),
+		Time:   time.Now().UTC().Format(time.RFC3339),
+	})
+}
+
 // OnPresence is wired into node.Config.PresenceChanged so contact
 // online/offline flips are pushed to connected clients.
 func (s *Server) OnPresence(peerID string, online bool) {

@@ -1,8 +1,9 @@
 // Package messenger implements the E2EE messaging layer on top of the
 // Double Ratchet: envelope construction, conversation resolution, atomic
 // send/receive with the ratchet state and skipped keys in one SQLite
-// transaction, the offline outbox with DELIVERY_ACK correlation, and
-// idempotent deduplication by wire message id.
+// transaction, the offline outbox with DELIVERY_ACK correlation, idempotent
+// deduplication by wire message id, and ephemeral typing/read signals
+// sealed under the same ratchet session.
 //
 // Every state-changing operation runs inside a single BEGIN IMMEDIATE
 // transaction, so a crash or restart can never leave the ratchet state, the
@@ -59,6 +60,12 @@ type Observer interface {
 	// of the confirmed message so clients can flip exactly that bubble to
 	// delivered.
 	OnMessageDelivered(peerID string, msgID []byte)
+	// OnTyping reports that peerID is composing a message. Typing signals
+	// are ephemeral and never stored.
+	OnTyping(peerID string)
+	// OnRead reports that peerID read one of our outbound messages. msgID
+	// is the 16-byte wire id of the message the peer marked as read.
+	OnRead(peerID string, msgID []byte)
 }
 
 // Messenger is the E2EE messaging engine of one node.
@@ -177,9 +184,214 @@ func (m *Messenger) HandleEnvelope(ctx context.Context, peerID string, envelope 
 		return m.handleMessage(ctx, peerID, env)
 	case TypeDeliveryAck:
 		return m.handleDeliveryAck(ctx, env.MsgID)
+	case TypeTyping:
+		return m.handleTyping(ctx, peerID, env)
+	case TypeReadReceipt:
+		return m.handleReadReceipt(ctx, peerID, env)
 	default:
 		return fmt.Errorf("messenger: unknown envelope type %d", env.Type)
 	}
+}
+
+// SendTyping delivers an ephemeral typing indicator to peerID over the live
+// session. The signal is sealed under the current ratchet state (so only a
+// peer holding the chain keys can produce it), never persisted and never
+// queued: when there is no sending chain yet (the peer has not sent us
+// anything) or no live session, the indicator is simply not sent.
+func (m *Messenger) SendTyping(ctx context.Context, peerID string) error {
+	contact, err := contacts.GetByPeerID(ctx, m.db, peerID)
+	if err != nil {
+		return err
+	}
+	msgID := make([]byte, msgIDSize)
+	if _, err := rand.Read(msgID); err != nil {
+		return fmt.Errorf("messenger: generate signal id: %w", err)
+	}
+
+	tx, err := m.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("messenger: begin: %w", err)
+	}
+	defer tx.Rollback() //nolint:errcheck // no-op after Commit
+
+	convID, err := m.resolveConversation(ctx, tx, contact.PeerID)
+	if err != nil {
+		return err
+	}
+	state, err := m.loadState(ctx, tx, convID, contact.X25519Pub)
+	if err != nil {
+		return err
+	}
+	hdr, payload, err := state.Seal(envelopeContext(TypeTyping, msgID), nil)
+	if err != nil {
+		if errors.Is(err, ratchet.ErrNotInitialized) {
+			// No sending chain yet; the peer must send us a message first.
+			return nil
+		}
+		return fmt.Errorf("messenger: seal typing: %w", err)
+	}
+	if err := m.saveState(ctx, tx, convID, state); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("messenger: commit typing: %w", err)
+	}
+	m.dispatchSignal(contact.PeerID, BuildEnvelope(TypeTyping, msgID, hdr, payload))
+	return nil
+}
+
+// SendReadReceipt tells peerID that the local user has read their messages
+// up to and including the peer's latest inbound message. The receipt carries
+// that message's wire id so the peer can flip exactly the matching outbound
+// message to read. Like typing it is best-effort: when there is no inbound
+// message to acknowledge or no sending chain yet, nothing is sent.
+func (m *Messenger) SendReadReceipt(ctx context.Context, peerID string) error {
+	contact, err := contacts.GetByPeerID(ctx, m.db, peerID)
+	if err != nil {
+		return err
+	}
+	convID, err := m.findConversation(ctx, contact.PeerID)
+	if err != nil {
+		return err
+	}
+	if convID == 0 {
+		return nil
+	}
+	var lastInbound []byte
+	err = m.db.QueryRowContext(ctx,
+		`SELECT msg_id FROM messages
+		 WHERE conversation_id = ? AND is_from_me = 0 AND msg_id IS NOT NULL
+		 ORDER BY id DESC LIMIT 1`, convID).Scan(&lastInbound)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil // Nothing to acknowledge.
+	}
+	if err != nil {
+		return fmt.Errorf("messenger: latest inbound lookup: %w", err)
+	}
+
+	tx, err := m.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("messenger: begin: %w", err)
+	}
+	defer tx.Rollback() //nolint:errcheck // no-op after Commit
+
+	state, err := m.loadState(ctx, tx, convID, contact.X25519Pub)
+	if err != nil {
+		return err
+	}
+	hdr, payload, err := state.Seal(envelopeContext(TypeReadReceipt, lastInbound), nil)
+	if err != nil {
+		if errors.Is(err, ratchet.ErrNotInitialized) {
+			return nil
+		}
+		return fmt.Errorf("messenger: seal read receipt: %w", err)
+	}
+	if err := m.saveState(ctx, tx, convID, state); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("messenger: commit read receipt: %w", err)
+	}
+	m.dispatchSignal(contact.PeerID, BuildEnvelope(TypeReadReceipt, lastInbound, hdr, payload))
+	return nil
+}
+
+// dispatchSignal sends a sealed ephemeral signal (typing, read receipt) over
+// the live session. Loss is acceptable: signals are never re-sent.
+func (m *Messenger) dispatchSignal(peerID string, envelope []byte) {
+	if m.sender == nil {
+		return
+	}
+	if err := m.sender.Send(peerID, envelope); err != nil {
+		m.logger("signal to %s not delivered (best effort): %v", peerID, err)
+	}
+}
+
+// handleTyping authenticates an ephemeral typing indicator. Nothing is
+// stored: the envelope is opened under the ratchet session (so only a peer
+// holding the chain keys can produce one) and forwarded to the observer.
+func (m *Messenger) handleTyping(ctx context.Context, peerID string, env Envelope) error {
+	contact, err := contacts.GetByPeerID(ctx, m.db, peerID)
+	if err != nil {
+		return err
+	}
+	tx, err := m.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("messenger: begin: %w", err)
+	}
+	defer tx.Rollback() //nolint:errcheck // no-op after Commit
+
+	convID, err := m.resolveConversation(ctx, tx, contact.PeerID)
+	if err != nil {
+		return err
+	}
+	state, err := m.loadState(ctx, tx, convID, contact.X25519Pub)
+	if err != nil {
+		return err
+	}
+	sk := &txSkippedKeys{tx: tx, convID: convID}
+	if _, err := state.Open(m.id.X25519Private(), env.Header, env.context(), env.Payload, sk); err != nil {
+		return fmt.Errorf("messenger: open typing from %s: %w", peerID, err)
+	}
+	// A ratchet step may have run during Open; persist the advanced state.
+	if err := m.saveState(ctx, tx, convID, state); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("messenger: commit typing: %w", err)
+	}
+	if m.observer != nil {
+		m.observer.OnTyping(peerID)
+	}
+	return nil
+}
+
+// handleReadReceipt marks the outbound message the peer read as read and
+// notifies the observer. The receipt's MsgID is the wire id of one of our
+// sent messages; unknown ids are ignored, which makes the handler idempotent.
+func (m *Messenger) handleReadReceipt(ctx context.Context, peerID string, env Envelope) error {
+	contact, err := contacts.GetByPeerID(ctx, m.db, peerID)
+	if err != nil {
+		return err
+	}
+	tx, err := m.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("messenger: begin: %w", err)
+	}
+	defer tx.Rollback() //nolint:errcheck // no-op after Commit
+
+	convID, err := m.resolveConversation(ctx, tx, contact.PeerID)
+	if err != nil {
+		return err
+	}
+	state, err := m.loadState(ctx, tx, convID, contact.X25519Pub)
+	if err != nil {
+		return err
+	}
+	sk := &txSkippedKeys{tx: tx, convID: convID}
+	if _, err := state.Open(m.id.X25519Private(), env.Header, env.context(), env.Payload, sk); err != nil {
+		return fmt.Errorf("messenger: open read receipt from %s: %w", peerID, err)
+	}
+	if err := m.saveState(ctx, tx, convID, state); err != nil {
+		return err
+	}
+	res, err := tx.ExecContext(ctx,
+		`UPDATE messages SET status = 'read'
+		 WHERE msg_id = ? AND is_from_me = 1 AND status <> 'read'`, env.MsgID)
+	if err != nil {
+		return fmt.Errorf("messenger: mark read by peer: %w", err)
+	}
+	changed, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("messenger: read receipt rows: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("messenger: commit read receipt: %w", err)
+	}
+	if changed > 0 && m.observer != nil {
+		m.observer.OnRead(peerID, env.MsgID)
+	}
+	return nil
 }
 
 // handleMessage decrypts and stores an inbound chat message, then answers
@@ -299,8 +511,11 @@ func (m *Messenger) handleDeliveryAck(ctx context.Context, wireMsgID []byte) err
 	if _, err := tx.ExecContext(ctx, `DELETE FROM outbox WHERE msg_id = ?`, rowID); err != nil {
 		return fmt.Errorf("messenger: remove outbox entry: %w", err)
 	}
+	// Guard against regressing an already-read message: a re-sent ACK
+	// (sealed after the peer's read receipt) must not flip 'read' back to
+	// 'delivered'.
 	if _, err := tx.ExecContext(ctx,
-		`UPDATE messages SET status = 'delivered' WHERE id = ?`, rowID); err != nil {
+		`UPDATE messages SET status = 'delivered' WHERE id = ? AND status = 'pending'`, rowID); err != nil {
 		return fmt.Errorf("messenger: mark delivered: %w", err)
 	}
 	if err := tx.Commit(); err != nil {
