@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>p2pchat</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body data-view="list">
+  <div id="login" class="login" hidden>
+    <form id="login-form" class="login-card" novalidate>
+      <h1 class="logo">p2pchat</h1>
+      <p class="hint">Локальный узел защищён токеном. Найдите файл daemon.token в каталоге данных узла и введите его.</p>
+      <div class="field">
+        <label for="token-input">Токен</label>
+        <input id="token-input" name="token" type="password" autocomplete="off" spellcheck="false" required>
+      </div>
+      <p id="login-error" class="error" role="alert" hidden></p>
+      <button type="submit" class="btn primary block">Войти</button>
+    </form>
+  </div>
+
+  <div id="app" class="app" hidden>
+    <aside class="sidebar" aria-label="Контакты">
+      <header class="sidebar-header">
+        <div class="me">
+          <span class="avatar" id="me-avatar" aria-hidden="true"></span>
+          <span class="me-name" id="me-peer" title="Ваш PeerID">...</span>
+        </div>
+        <div class="sidebar-actions">
+          <button id="btn-invite" class="btn subtle" type="button">Мой invite</button>
+          <button id="btn-add" class="btn primary" type="button">Добавить контакт</button>
+        </div>
+      </header>
+      <p id="conn" class="conn" role="status"><span class="dot" aria-hidden="true"></span><span id="conn-text">Подключение</span></p>
+      <ul id="contacts" class="contacts"></ul>
+      <p id="contacts-empty" class="empty" hidden>Контактов пока нет. Добавьте контакт по invite-строке.</p>
+      <p id="contacts-error" class="error pad" role="alert" hidden></p>
+    </aside>
+
+    <main class="chat" aria-label="Чат">
+      <div id="chat-placeholder" class="chat-placeholder">
+        <p>Выберите контакт в списке слева или добавьте новый.</p>
+      </div>
+      <div id="chat-pane" class="chat-pane" hidden>
+        <header class="chat-header">
+          <button id="btn-back" class="btn subtle back" type="button">К списку</button>
+          <span class="avatar" id="chat-avatar" aria-hidden="true"></span>
+          <div class="chat-title">
+            <h2 id="chat-name"></h2>
+            <p id="chat-sub" class="sub"></p>
+          </div>
+          <button id="btn-safety" class="btn subtle" type="button">Safety Number</button>
+        </header>
+        <div id="messages" class="messages" role="log" aria-label="Сообщения диалога"></div>
+        <p id="messages-empty" class="empty center" hidden>Сообщений пока нет. Напишите первое.</p>
+        <p id="messages-error" class="error pad" role="alert" hidden></p>
+        <form id="composer" class="composer">
+          <label class="sr-only" for="msg-input">Текст сообщения</label>
+          <textarea id="msg-input" rows="1" placeholder="Сообщение" required></textarea>
+          <button type="submit" id="btn-send" class="btn primary">Отправить</button>
+        </form>
+        <p id="send-error" class="error pad" role="alert" hidden></p>
+      </div>
+    </main>
+  </div>
+
+  <div id="modal-backdrop" class="modal-backdrop" hidden>
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+      <header class="modal-header">
+        <h3 id="modal-title"></h3>
+        <button id="modal-close" class="btn subtle" type="button" aria-label="Закрыть">Закрыть</button>
+      </header>
+      <div id="modal-body" class="modal-body"></div>
+    </div>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

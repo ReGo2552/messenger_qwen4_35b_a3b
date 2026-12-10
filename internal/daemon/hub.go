@@ -26,10 +26,13 @@ const (
 // same shape is used by the interactive CLI and the web UI, so both stay
 // in sync.
 type Event struct {
-	Type     string `json:"type"`
-	PeerID   string `json:"peer_id,omitempty"`
-	Alias    string `json:"alias,omitempty"`
-	Body     string `json:"body,omitempty"`
+	Type   string `json:"type"`
+	PeerID string `json:"peer_id,omitempty"`
+	Alias  string `json:"alias,omitempty"`
+	Body   string `json:"body,omitempty"`
+	// MsgID is the hex wire id of a message event; clients deduplicate
+	// their optimistic copies against echoes with it.
+	MsgID    string `json:"msg_id,omitempty"`
 	FromMe   bool   `json:"from_me,omitempty"`
 	Online   bool   `json:"online,omitempty"`
 	Verified bool   `json:"verified,omitempty"`

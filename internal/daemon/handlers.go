@@ -3,9 +3,11 @@ package daemon
 import (
 	"context"
 	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net/http"
 	"strings"
 	"time"
@@ -17,7 +19,9 @@ import (
 )
 
 // routes wires the local API. Everything except the token check itself is
-// loopback-only by construction (the listener binds 127.0.0.1).
+// loopback-only by construction (the listener binds 127.0.0.1). The
+// embedded web UI is served at "/" without a token (it carries no secret;
+// every API call still requires the local token).
 func (s *Server) routes() *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/v1/whoami", s.authed(s.handleWhoami))
@@ -25,11 +29,37 @@ func (s *Server) routes() *http.ServeMux {
 	mux.HandleFunc("POST /api/v1/contacts", s.authed(s.handleAddContact))
 	mux.HandleFunc("GET /api/v1/history", s.authed(s.handleHistory))
 	mux.HandleFunc("POST /api/v1/messages", s.authed(s.handleSendMessage))
+	mux.HandleFunc("POST /api/v1/read", s.authed(s.handleMarkRead))
 	mux.HandleFunc("GET /api/v1/safety", s.authed(s.handleSafety))
 	mux.HandleFunc("POST /api/v1/verify", s.authed(s.handleVerify))
+	mux.HandleFunc("GET /api/v1/invite", s.authed(s.handleInvite))
 	mux.HandleFunc("GET /api/v1/events", s.authed(s.handleEvents))
 	mux.HandleFunc("GET /api/v1/presence", s.authed(s.handlePresence))
+
+	webFS, err := fs.Sub(webAssets, "web")
+	if err != nil {
+		// Unreachable: "web" is a plain directory inside the module.
+		panic(err)
+	}
+	mux.Handle("GET /", securityHeaders(http.FileServerFS(webFS)))
 	return mux
+}
+
+// securityHeaders hardens the embedded UI responses. The CSP allows only
+// same-origin scripts, styles and connections (the local WS API), which
+// together with textContent-only rendering is the XSS defense required by
+// the spec.
+func securityHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		h.Set("Content-Security-Policy",
+			"default-src 'self'; script-src 'self'; style-src 'self'; "+
+				"img-src 'self' data:; connect-src 'self'; "+
+				"frame-ancestors 'none'; base-uri 'none'")
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("Referrer-Policy", "no-referrer")
+		next.ServeHTTP(w, r)
+	})
 }
 
 // authed wraps a handler with local-token authentication. REST clients
@@ -57,12 +87,14 @@ type contactJSON struct {
 	Addr     string `json:"addr"`
 	Verified bool   `json:"verified"`
 	Online   bool   `json:"online"`
+	Unread   int    `json:"unread"`
 }
 
 type messageJSON struct {
 	Body      string `json:"body"`
 	Status    string `json:"status"`
 	FromMe    bool   `json:"from_me"`
+	MsgID     string `json:"msg_id,omitempty"`
 	CreatedAt string `json:"created_at"`
 }
 
@@ -74,6 +106,10 @@ type addContactReq struct {
 type sendMessageReq struct {
 	To   string `json:"to"`
 	Body string `json:"body"`
+}
+
+type markReadReq struct {
+	Peer string `json:"peer"`
 }
 
 type verifyReq struct {
@@ -93,9 +129,16 @@ func (s *Server) handleListContacts(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	unread, err := s.msg.UnreadCounts(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
 	out := make([]contactJSON, 0, len(list))
 	for _, c := range list {
-		out = append(out, s.contactJSON(c))
+		cj := s.contactJSON(c)
+		cj.Unread = unread[c.PeerID]
+		out = append(out, cj)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"contacts": out})
 }
@@ -160,6 +203,7 @@ func (s *Server) handleHistory(w http.ResponseWriter, r *http.Request) {
 			Body:      m.Body,
 			Status:    m.Status,
 			FromMe:    m.FromMe,
+			MsgID:     m.MsgID,
 			CreatedAt: m.CreatedAt,
 		})
 	}
@@ -177,14 +221,69 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, err.Error())
 		return
 	}
-	if _, err := s.msg.Send(r.Context(), peer, req.Body); err != nil {
+	msgID, err := s.msg.Send(r.Context(), peer, req.Body)
+	if err != nil {
 		writeErr(w, http.StatusUnprocessableEntity, err.Error())
 		return
 	}
+	hexID := hex.EncodeToString(msgID)
+	// Echo the send to every other local WS client (browser tabs, CLI
+	// sessions) so all UIs stay in sync. The sending client deduplicates
+	// against its optimistic copy by msg id.
+	s.hub.broadcast(Event{
+		Type:   EventMessage,
+		PeerID: peer,
+		Alias:  s.aliasOf(peer),
+		Body:   req.Body,
+		MsgID:  hexID,
+		FromMe: true,
+		Time:   time.Now().UTC().Format(time.RFC3339),
+	})
 	writeJSON(w, http.StatusAccepted, map[string]string{
 		"peer_id": peer,
+		"msg_id":  hexID,
 		"status":  "pending",
 	})
+}
+
+// handleMarkRead clears the unread counter of one conversation.
+func (s *Server) handleMarkRead(w http.ResponseWriter, r *http.Request) {
+	var req markReadReq
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON body: "+err.Error())
+		return
+	}
+	peer, err := s.resolvePeer(r, req.Peer)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, err.Error())
+		return
+	}
+	n, err := s.msg.MarkRead(r.Context(), peer)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"peer_id": peer, "marked": n})
+}
+
+// handleInvite returns a fresh invite string for this node, signed with the
+// node identity and carrying the node's current listen address.
+func (s *Server) handleInvite(w http.ResponseWriter, r *http.Request) {
+	if s.n == nil {
+		writeErr(w, http.StatusConflict, "node is not running; cannot generate invite")
+		return
+	}
+	addr := s.n.Addr()
+	if addr == "" {
+		writeErr(w, http.StatusConflict, "node has no listen address yet")
+		return
+	}
+	inv, err := invite.Generate(s.id, addr)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"invite": inv})
 }
 
 func (s *Server) handleSafety(w http.ResponseWriter, r *http.Request) {

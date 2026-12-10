@@ -12,6 +12,7 @@ import (
 	"context"
 	"crypto/rand"
 	"database/sql"
+	"embed"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -29,6 +30,12 @@ import (
 	"p2pchat/internal/messenger"
 	"p2pchat/internal/node"
 )
+
+// webAssets carries the embedded single-page web UI (pure HTML/CSS/JS, no
+// build step). It is served strictly through the loopback listener.
+//
+//go:embed web
+var webAssets embed.FS
 
 const (
 	// TokenFileName is the name of the persisted API token inside the
@@ -204,16 +211,18 @@ func (s *Server) OnMessageReceived(peerID string, msg messenger.Message) {
 		PeerID: peerID,
 		Alias:  s.aliasOf(peerID),
 		Body:   msg.Body,
+		MsgID:  msg.MsgID,
 		FromMe: msg.FromMe,
 		Time:   msg.CreatedAt,
 	})
 }
 
-func (s *Server) OnMessageDelivered(peerID string) {
+func (s *Server) OnMessageDelivered(peerID string, msgID []byte) {
 	s.hub.broadcast(Event{
 		Type:   EventDelivered,
 		PeerID: peerID,
 		Alias:  s.aliasOf(peerID),
+		MsgID:  hex.EncodeToString(msgID),
 		Time:   time.Now().UTC().Format(time.RFC3339),
 	})
 }

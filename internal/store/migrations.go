@@ -93,6 +93,17 @@ var migrations = []migration{
 			`CREATE UNIQUE INDEX idx_messages_msg_id ON messages(msg_id)`,
 		},
 	},
+	{
+		Version: 3,
+		Name:    "messages_read_flag",
+		Up: []string{
+			// read marks inbound messages the local user has seen (opened
+			// the conversation), powering per-contact unread counters in
+			// the web UI. Outbound messages keep the default 0 and are
+			// never counted.
+			`ALTER TABLE messages ADD COLUMN read INTEGER NOT NULL DEFAULT 0`,
+		},
+	},
 }
 
 // Migrate applies all pending migrations in order, each inside its own

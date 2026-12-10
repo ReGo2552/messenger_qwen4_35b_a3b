@@ -16,6 +16,7 @@ import (
 	"context"
 	"crypto/rand"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"time"
@@ -54,8 +55,10 @@ type Observer interface {
 	// OnMessageReceived reports a freshly decrypted inbound chat message.
 	OnMessageReceived(peerID string, msg Message)
 	// OnMessageDelivered reports that a message we sent was confirmed by
-	// the peer's authenticated DELIVERY_ACK.
-	OnMessageDelivered(peerID string)
+	// the peer's authenticated DELIVERY_ACK. msgID is the 16-byte wire id
+	// of the confirmed message so clients can flip exactly that bubble to
+	// delivered.
+	OnMessageDelivered(peerID string, msgID []byte)
 }
 
 // Messenger is the E2EE messaging engine of one node.
@@ -260,6 +263,7 @@ func (m *Messenger) handleMessage(ctx context.Context, peerID string, env Envelo
 			Body:      string(plaintext),
 			Status:    "received",
 			FromMe:    false,
+			MsgID:     hex.EncodeToString(env.MsgID),
 			CreatedAt: time.Now().UTC().Format(time.RFC3339),
 		})
 	}
@@ -304,7 +308,7 @@ func (m *Messenger) handleDeliveryAck(ctx context.Context, wireMsgID []byte) err
 	}
 	m.logger("message %x confirmed delivered", wireMsgID)
 	if m.observer != nil {
-		m.observer.OnMessageDelivered(targetPeer)
+		m.observer.OnMessageDelivered(targetPeer, wireMsgID)
 	}
 	return nil
 }
@@ -366,10 +370,65 @@ func (m *Messenger) PendingOutbox(ctx context.Context, peerID string) (int, erro
 
 // Message is one row of the conversation history.
 type Message struct {
-	Body      string
-	Status    string
-	FromMe    bool
+	Body   string
+	Status string
+	FromMe bool
+	// MsgID is the hex-encoded 16-byte wire id, used by clients to
+	// deduplicate their own optimistic copies against WS echoes. It is
+	// empty for legacy rows created before the msg_id column existed.
+	MsgID     string
 	CreatedAt string
+}
+
+// MarkRead marks every inbound message of the conversation with peerID as
+// read and returns how many rows changed. It powers the unread counters in
+// the web UI; outbound messages are never counted.
+func (m *Messenger) MarkRead(ctx context.Context, peerID string) (int, error) {
+	convID, err := m.findConversation(ctx, peerID)
+	if err != nil {
+		return 0, err
+	}
+	if convID == 0 {
+		return 0, nil
+	}
+	res, err := m.db.ExecContext(ctx,
+		`UPDATE messages SET read = 1
+		 WHERE conversation_id = ? AND is_from_me = 0 AND read = 0`, convID)
+	if err != nil {
+		return 0, fmt.Errorf("messenger: mark read: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("messenger: mark read rows: %w", err)
+	}
+	return int(n), nil
+}
+
+// UnreadCounts returns, for every peer that shares a direct conversation
+// with this node, the number of inbound messages not yet marked read.
+func (m *Messenger) UnreadCounts(ctx context.Context) (map[string]int, error) {
+	rows, err := m.db.QueryContext(ctx,
+		`SELECT cm.peer_id, COUNT(m.id)
+		 FROM conversation_members cm
+		 JOIN conversations c ON c.id = cm.conversation_id AND c.type = 'direct'
+		 JOIN messages m ON m.conversation_id = c.id
+		 	AND m.is_from_me = 0 AND m.read = 0
+		 WHERE cm.peer_id != ?
+		 GROUP BY cm.peer_id`, m.id.PeerID())
+	if err != nil {
+		return nil, fmt.Errorf("messenger: unread counts: %w", err)
+	}
+	defer rows.Close()
+	out := map[string]int{}
+	for rows.Next() {
+		var peer string
+		var n int
+		if err := rows.Scan(&peer, &n); err != nil {
+			return nil, fmt.Errorf("messenger: unread scan: %w", err)
+		}
+		out[peer] = n
+	}
+	return out, rows.Err()
 }
 
 // History returns the conversation with peerID ordered by arrival.
@@ -382,7 +441,7 @@ func (m *Messenger) History(ctx context.Context, peerID string) ([]Message, erro
 		return nil, nil
 	}
 	rows, err := m.db.QueryContext(ctx,
-		`SELECT body, status, is_from_me, created_at FROM messages
+		`SELECT body, status, is_from_me, created_at, msg_id FROM messages
 		 WHERE conversation_id = ? ORDER BY id`, convID)
 	if err != nil {
 		return nil, fmt.Errorf("messenger: history: %w", err)
@@ -394,11 +453,15 @@ func (m *Messenger) History(ctx context.Context, peerID string) ([]Message, erro
 		var (
 			msg    Message
 			fromMe int
+			rawID  []byte
 		)
-		if err := rows.Scan(&msg.Body, &msg.Status, &fromMe, &msg.CreatedAt); err != nil {
+		if err := rows.Scan(&msg.Body, &msg.Status, &fromMe, &msg.CreatedAt, &rawID); err != nil {
 			return nil, fmt.Errorf("messenger: history scan: %w", err)
 		}
 		msg.FromMe = fromMe != 0
+		if len(rawID) > 0 {
+			msg.MsgID = hex.EncodeToString(rawID)
+		}
 		out = append(out, msg)
 	}
 	return out, rows.Err()

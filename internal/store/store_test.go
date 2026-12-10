@@ -53,8 +53,14 @@ func TestOpenCreatesSchemaAndAppliesPragmas(t *testing.T) {
 	if err != nil {
 		t.Fatalf("AppliedMigrations: %v", err)
 	}
-	if len(versions) != 2 || versions[0] != 1 || versions[1] != 2 {
-		t.Errorf("AppliedMigrations = %v, want [1 2]", versions)
+	if len(versions) != len(migrations) {
+		t.Fatalf("AppliedMigrations = %v, want %d migrations", versions, len(migrations))
+	}
+	for i, m := range migrations {
+		if versions[i] != m.Version {
+			t.Errorf("AppliedMigrations = %v, want every migration version in order", versions)
+			break
+		}
 	}
 }
 
@@ -79,8 +85,14 @@ func TestMigrateIsIdempotent(t *testing.T) {
 	if err != nil {
 		t.Fatalf("AppliedMigrations: %v", err)
 	}
-	if len(versions) != 2 || versions[0] != 1 || versions[1] != 2 {
-		t.Errorf("AppliedMigrations after reopen = %v, want [1 2]", versions)
+	if len(versions) != len(migrations) {
+		t.Fatalf("AppliedMigrations after reopen = %v, want %d migrations", versions, len(migrations))
+	}
+	for i, m := range migrations {
+		if versions[i] != m.Version {
+			t.Errorf("AppliedMigrations after reopen = %v, want every migration version in order", versions)
+			break
+		}
 	}
 }
 
