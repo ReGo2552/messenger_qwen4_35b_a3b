@@ -30,6 +30,15 @@ type Options struct {
 	ReadPassword func(prompt string) (string, error)
 	Stdout       io.Writer
 	Stderr       io.Writer
+
+	// UIAddr is the daemon API address for the interactive CLI
+	// (default: daemon.DefaultUIAddr).
+	UIAddr string
+	// Token overrides the daemon API token (default: read from the data
+	// directory token file).
+	Token string
+	// Stdin is the input source of the interactive CLI (default: os.Stdin).
+	Stdin io.Reader
 }
 
 func (o Options) password(ask string) (string, error) {

@@ -10,6 +10,8 @@
 //	p2pchat send          <peer> <text...> [--data-dir DIR]
 //	p2pchat history      <peer>        [--data-dir DIR]
 //	p2pchat node         --listen H:P  [--data-dir DIR]
+//	p2pchat daemon       --listen H:P [--ui-addr 127.0.0.1:P] [--data-dir DIR]
+//	p2pchat cli        [--ui-addr 127.0.0.1:P] [--data-dir DIR]
 package main
 
 import (
@@ -50,6 +52,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		addr   string
 		listen string
 		alias  string
+		uiAddr string
+		token  string
 	)
 	switch cmd {
 	case "init":
@@ -63,6 +67,12 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	case "history":
 	case "node":
 		fs.StringVar(&listen, "listen", "", "address to listen on (host:port)")
+	case "daemon":
+		fs.StringVar(&listen, "listen", "", "address to listen on (host:port)")
+		fs.StringVar(&uiAddr, "ui-addr", "", "local API address (default 127.0.0.1:8765, loopback only)")
+	case "cli":
+		fs.StringVar(&uiAddr, "ui-addr", "", "daemon API address (default 127.0.0.1:8765)")
+		fs.StringVar(&token, "token", "", "daemon API token (default: token file in the data dir)")
 	case "help", "-h", "--help":
 		usage(stdout)
 		return nil
@@ -107,6 +117,13 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		return cli.History(opts, fs.Arg(0))
 	case "node":
 		return cli.RunNode(ctx, opts, listen)
+	case "daemon":
+		opts.UIAddr = uiAddr
+		return cli.RunDaemon(ctx, opts, listen, uiAddr)
+	case "cli":
+		opts.UIAddr = uiAddr
+		opts.Token = token
+		return cli.RunInteractive(ctx, opts, uiAddr)
 	}
 	return nil
 }
@@ -141,11 +158,15 @@ Commands:
   send <peer> <text...>       encrypt and queue a message for a peer (peer = PeerID or alias)
   history <peer>              show the conversation with a peer (peer = PeerID or alias)
   node                        run the P2P node (listener, presence, auto-reconnect)
+  daemon                      run the node plus the local HTTP+WS API (127.0.0.1 only)
+  cli                         interactive CLI client for a running daemon
 
 Flags:
   --data-dir DIR      node data directory (default: platform data dir/p2pchat)
   --addr HOST:PORT    node address (required by export-invite)
-  --listen HOST:PORT  listen address (required by node)
+  --listen HOST:PORT  listen address (required by node and daemon)
+  --ui-addr HOST:PORT local API address (daemon/cli, default 127.0.0.1:8765)
+  --token TOKEN       daemon API token (cli; default: token file in the data dir)
   --alias NAME        local alias (optional, for add-contact)
 
 Flags must come before positional arguments, e.g.:

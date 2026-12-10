@@ -13,6 +13,9 @@ const (
 	KeystoreFileName = "vault.enc"
 	// DBFileName is the local SQLite database.
 	DBFileName = "p2pchat.db"
+	// TokenFileName is the local daemon API token (mode 0600), used by
+	// the interactive CLI and the embedded web UI to authenticate.
+	TokenFileName = "daemon.token"
 )
 
 // Config holds runtime configuration of a node.
@@ -42,4 +45,9 @@ func (c Config) KeystorePath() string {
 // DBPath returns the path of the SQLite database in the data dir.
 func (c Config) DBPath() string {
 	return filepath.Join(c.DataDir, DBFileName)
+}
+
+// TokenPath returns the path of the local daemon API token in the data dir.
+func (c Config) TokenPath() string {
+	return filepath.Join(c.DataDir, TokenFileName)
 }

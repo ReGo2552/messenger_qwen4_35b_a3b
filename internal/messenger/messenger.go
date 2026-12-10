@@ -18,6 +18,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"time"
 
 	"p2pchat/internal/contacts"
 	"p2pchat/internal/identity"
@@ -45,12 +46,25 @@ type Sender interface {
 	Send(peerID string, envelope []byte) error
 }
 
+// Observer receives asynchronous conversation events after they have been
+// committed to the database. The daemon registers one to push events to
+// connected local API clients. Implementations must not block for long;
+// they are invoked from node and HTTP goroutines.
+type Observer interface {
+	// OnMessageReceived reports a freshly decrypted inbound chat message.
+	OnMessageReceived(peerID string, msg Message)
+	// OnMessageDelivered reports that a message we sent was confirmed by
+	// the peer's authenticated DELIVERY_ACK.
+	OnMessageDelivered(peerID string)
+}
+
 // Messenger is the E2EE messaging engine of one node.
 type Messenger struct {
-	db     *sql.DB
-	id     *identity.Identity
-	sender Sender // may be nil (outbox-only mode, e.g. the CLI)
-	logger func(format string, args ...any)
+	db       *sql.DB
+	id       *identity.Identity
+	sender   Sender   // may be nil (outbox-only mode, e.g. the CLI)
+	observer Observer // may be nil (events disabled)
+	logger   func(format string, args ...any)
 }
 
 // New prepares a Messenger. sender may be nil; logger defaults to a no-op.
@@ -72,6 +86,10 @@ func New(db *sql.DB, id *identity.Identity, sender Sender, logger func(string, .
 // whose node partner delivers from the shared database). The node calls it
 // during construction to wire itself in as the sender.
 func (m *Messenger) SetSender(s Sender) { m.sender = s }
+
+// SetObserver registers the Observer that receives inbound-message and
+// delivery-confirmation events; nil disables event notifications.
+func (m *Messenger) SetObserver(o Observer) { m.observer = o }
 
 // DB exposes the underlying database (used by tests and the CLI history
 // command).
@@ -237,6 +255,14 @@ func (m *Messenger) handleMessage(ctx context.Context, peerID string, env Envelo
 	}
 
 	m.logger("received message from %s (%d bytes)", peerID, len(plaintext))
+	if m.observer != nil {
+		m.observer.OnMessageReceived(peerID, Message{
+			Body:      string(plaintext),
+			Status:    "received",
+			FromMe:    false,
+			CreatedAt: time.Now().UTC().Format(time.RFC3339),
+		})
+	}
 	return m.dispatchACK(ctx, contact.PeerID, ackEnv)
 }
 
@@ -251,9 +277,10 @@ func (m *Messenger) handleDeliveryAck(ctx context.Context, wireMsgID []byte) err
 	defer tx.Rollback() //nolint:errcheck // no-op after Commit
 
 	var rowID int64
+	var targetPeer string
 	err = tx.QueryRowContext(ctx,
-		`SELECT o.msg_id FROM outbox o JOIN messages m ON m.id = o.msg_id WHERE m.msg_id = ?`,
-		wireMsgID).Scan(&rowID)
+		`SELECT o.msg_id, o.target_peer_id FROM outbox o JOIN messages m ON m.id = o.msg_id WHERE m.msg_id = ?`,
+		wireMsgID).Scan(&rowID, &targetPeer)
 	if errors.Is(err, sql.ErrNoRows) {
 		// Already delivered (or never ours): ACKs are idempotent.
 		if err := tx.Commit(); err != nil {
@@ -276,6 +303,9 @@ func (m *Messenger) handleDeliveryAck(ctx context.Context, wireMsgID []byte) err
 		return fmt.Errorf("messenger: commit ack: %w", err)
 	}
 	m.logger("message %x confirmed delivered", wireMsgID)
+	if m.observer != nil {
+		m.observer.OnMessageDelivered(targetPeer)
+	}
 	return nil
 }
 

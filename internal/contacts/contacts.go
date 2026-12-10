@@ -82,6 +82,20 @@ func Add(ctx context.Context, db *sql.DB, inv *invite.Invite, alias string) erro
 	return nil
 }
 
+// SetVerified marks a contact's Safety Number as verified (or un-verifies
+// it). It fails with ErrNotFound when the contact is unknown.
+func SetVerified(ctx context.Context, db *sql.DB, peerID string, verified bool) error {
+	res, err := db.ExecContext(ctx,
+		`UPDATE contacts SET verified = ? WHERE peer_id = ?`, verified, peerID)
+	if err != nil {
+		return fmt.Errorf("contacts: set verified: %w", err)
+	}
+	if n, err := res.RowsAffected(); err == nil && n == 0 {
+		return fmt.Errorf("%w: %s", ErrNotFound, peerID)
+	}
+	return nil
+}
+
 // List returns all contacts ordered by alias then PeerID.
 func List(ctx context.Context, db *sql.DB) ([]Contact, error) {
 	rows, err := db.QueryContext(ctx,
