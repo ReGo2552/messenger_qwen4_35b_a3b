@@ -37,6 +37,9 @@ type GroupInfo struct {
 	Name    string
 	// Epoch is the current (latest) epoch of the group key.
 	Epoch   uint64
+	// Creator is the PeerID of the group creator: only they may change the
+	// membership (add/remove members, rotate the epoch key).
+	Creator string
 	Members []string
 }
 
@@ -153,12 +156,14 @@ func (m *Messenger) CreateGroup(ctx context.Context, name string, memberPeerIDs 
 	return gidHex, nil
 }
 
-// AddGroupMember adds peerID to the group (this node must be a member; the
-// new member must be a known contact) and distributes the current epoch key
-// plus the updated membership list: a GroupInvite to the new member and a
-// GroupKeyDist to every other member. The new member automatically learns
-// the other members' keys and addresses from the invite and stores them as
-// contacts.
+// AddGroupMember adds peerID to the group (only the group creator may add
+// members; the new member must be a known contact) and distributes the
+// current epoch key plus the updated membership list: a GroupInvite to the
+// new member and a GroupKeyDist to every other member. The new member
+// automatically learns the other members' keys and addresses from the
+// invite and stores them as contacts. Membership changes are creator-only
+// so a rogue member cannot redistribute keys under its own authority
+// (see applyKeyDist authorization).
 func (m *Messenger) AddGroupMember(ctx context.Context, groupIDHex, peerID string) error {
 	gid, err := group.ParseGroupID(groupIDHex)
 	if err != nil {
@@ -178,7 +183,7 @@ func (m *Messenger) AddGroupMember(ctx context.Context, groupIDHex, peerID strin
 	if err != nil {
 		return err
 	}
-	if err := m.requireGroupMember(ctx, tx, convID); err != nil {
+	if err := m.requireGroupCreator(ctx, tx, convID); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx,
@@ -485,21 +490,22 @@ func (m *Messenger) GroupHistory(ctx context.Context, groupIDHex string) ([]Mess
 // ListGroups returns every group this node is a member of.
 func (m *Messenger) ListGroups(ctx context.Context) ([]GroupInfo, error) {
 	rows, err := m.db.QueryContext(ctx,
-		`SELECT g.group_id, g.name, g.current_epoch, g.conversation_id
+		`SELECT g.group_id, g.name, g.current_epoch, g.creator_peer_id, g.conversation_id
 		 FROM groups g ORDER BY g.conversation_id`)
 	if err != nil {
 		return nil, fmt.Errorf("messenger: list groups: %w", err)
 	}
 	type groupRow struct {
-		id     []byte
-		name   string
-		epoch  uint64
-		convID int64
+		id      []byte
+		name    string
+		epoch   uint64
+		creator string
+		convID  int64
 	}
 	var rowList []groupRow
 	for rows.Next() {
 		var r groupRow
-		if err := rows.Scan(&r.id, &r.name, &r.epoch, &r.convID); err != nil {
+		if err := rows.Scan(&r.id, &r.name, &r.epoch, &r.creator, &r.convID); err != nil {
 			rows.Close()
 			return nil, fmt.Errorf("messenger: list groups scan: %w", err)
 		}
@@ -521,6 +527,7 @@ func (m *Messenger) ListGroups(ctx context.Context) ([]GroupInfo, error) {
 			GroupID: hex.EncodeToString(r.id),
 			Name:    r.name,
 			Epoch:   r.epoch,
+			Creator: r.creator,
 			Members: members,
 		})
 	}

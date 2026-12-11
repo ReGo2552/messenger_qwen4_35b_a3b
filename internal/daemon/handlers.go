@@ -133,7 +133,10 @@ type groupJSON struct {
 	GroupID string   `json:"group_id"`
 	Name    string   `json:"name"`
 	Epoch   uint64   `json:"epoch"`
-	Members []string `json:"members"`
+	// CreatorPeerID is the group creator: clients only offer member
+	// exclusion to that peer (membership changes are creator-only).
+	CreatorPeerID string   `json:"creator_peer_id"`
+	Members       []string `json:"members"`
 }
 
 type createGroupReq struct {
@@ -443,10 +446,11 @@ func (s *Server) handleListGroups(w http.ResponseWriter, r *http.Request) {
 	out := make([]groupJSON, 0, len(groups))
 	for _, g := range groups {
 		out = append(out, groupJSON{
-			GroupID: g.GroupID,
-			Name:    g.Name,
-			Epoch:   g.Epoch,
-			Members: g.Members,
+			GroupID:       g.GroupID,
+			Name:          g.Name,
+			Epoch:         g.Epoch,
+			CreatorPeerID: g.Creator,
+			Members:       g.Members,
 		})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"groups": out})

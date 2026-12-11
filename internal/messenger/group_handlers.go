@@ -77,6 +77,20 @@ func (m *Messenger) isGroupMember(ctx context.Context, tx *sql.Tx, convID int64,
 	return n > 0, nil
 }
 
+// requireGroupCreator fails with ErrNotGroupCreator unless this node is the
+// creator of the group: membership changes (add/remove) are creator-only,
+// so a rogue member cannot redistribute keys under its own authority.
+func (m *Messenger) requireGroupCreator(ctx context.Context, tx *sql.Tx, convID int64) error {
+	creator, err := m.groupCreator(ctx, tx, convID)
+	if err != nil {
+		return err
+	}
+	if creator != m.id.PeerID() {
+		return ErrNotGroupCreator
+	}
+	return nil
+}
+
 func (m *Messenger) groupCreator(ctx context.Context, tx *sql.Tx, convID int64) (string, error) {
 	var scan scanner = m.db
 	if tx != nil {
@@ -472,14 +486,17 @@ func (m *Messenger) handleGroupControl(ctx context.Context, peerID string, env E
 		return err
 	}
 
-	// Idempotent dedup by the control envelope's wire id.
-	var existing int
+	// Idempotent dedup by the control envelope's wire id, recorded in the
+	// same table as 1-1 envelopes (migration 6): a re-delivery after a lost
+	// ACK carries an already-consumed ratchet message number, and Open would
+	// reject it instead of reaching the idempotent path below.
+	var dup int
 	if err := tx.QueryRowContext(ctx,
-		`SELECT COUNT(*) FROM messages WHERE msg_id = ?`, env.MsgID).Scan(&existing); err != nil {
+		`SELECT COUNT(*) FROM inbound_envelopes WHERE wire_msg_id = ?`, env.MsgID).Scan(&dup); err != nil {
 		return fmt.Errorf("messenger: control dedup check: %w", err)
 	}
 	var ackEnv []byte
-	if existing > 0 {
+	if dup > 0 {
 		ackEnv, err = m.sealACK(state, env.MsgID)
 		if err != nil {
 			return err
@@ -509,14 +526,18 @@ func (m *Messenger) handleGroupControl(ctx context.Context, peerID string, env E
 	}
 	switch control[0] {
 	case group.TypeGroupInvite:
-		gidHex, newMembers, membersChg, err = m.applyGroupInvite(ctx, tx, control)
+		gidHex, newMembers, membersChg, err = m.applyGroupInvite(ctx, tx, peerID, control)
 	case group.TypeGroupKeyDist:
-		gidHex, newMembers, membersChg, err = m.applyKeyDist(ctx, tx, control)
+		gidHex, newMembers, membersChg, err = m.applyKeyDist(ctx, tx, peerID, control)
 	default:
 		err = fmt.Errorf("messenger: unknown group control type %d", control[0])
 	}
 	if err != nil {
 		return err
+	}
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO inbound_envelopes (wire_msg_id) VALUES (?)`, env.MsgID); err != nil {
+		return fmt.Errorf("messenger: record control envelope: %w", err)
 	}
 
 	ackEnv, err = m.sealACK(state, env.MsgID)
@@ -535,24 +556,46 @@ func (m *Messenger) handleGroupControl(ctx context.Context, peerID string, env E
 	return m.dispatchACK(ctx, contact.PeerID, ackEnv)
 }
 
-// applyGroupInvite processes a GroupInvite: it verifies that this node is
-// one of the invitees, imports the other members' keys as contacts (rejecting
-// key substitution) and creates or updates the local group state.
-func (m *Messenger) applyGroupInvite(ctx context.Context, tx *sql.Tx, data []byte) (gidHex string, members []string, changed bool, err error) {
+// applyGroupInvite processes a GroupInvite relayed over the 1-1 session
+// with peerID (the authenticated sender of the control envelope): it
+// verifies that this node is one of the invitees, imports the other
+// members' keys as contacts (rejecting key substitution) and creates or
+// updates the local group state. Authorization:
+//   - fresh group: the invite must name a creator, and both the sender and
+//     the creator must be listed as members;
+//   - known group: the sender must be a current member of it, and an epoch
+//     advance (re-key) may only come from the creator.
+func (m *Messenger) applyGroupInvite(ctx context.Context, tx *sql.Tx, peerID string, data []byte) (gidHex string, members []string, changed bool, err error) {
 	inv, err := group.ParseInvite(data)
 	if err != nil {
 		return "", nil, false, err
 	}
 	selfID := m.id.PeerID()
 	invited := false
+	creatorListed := false
 	for _, mem := range inv.Members {
 		if mem.PeerID == selfID {
 			invited = true
-			break
+		}
+		if mem.PeerID == inv.Creator {
+			creatorListed = true
 		}
 	}
 	if !invited {
 		return "", nil, false, errors.New("messenger: group invite does not include this node")
+	}
+	if inv.Creator == "" || !creatorListed {
+		return "", nil, false, errors.New("messenger: group invite has no valid creator")
+	}
+	senderListed := false
+	for _, mem := range inv.Members {
+		if mem.PeerID == peerID {
+			senderListed = true
+			break
+		}
+	}
+	if !senderListed {
+		return "", nil, false, fmt.Errorf("messenger: group invite sender %s is not a listed member", peerID)
 	}
 	for _, mem := range inv.Members {
 		if err := m.upsertMemberContact(ctx, tx, mem); err != nil {
@@ -595,14 +638,36 @@ func (m *Messenger) applyGroupInvite(ctx context.Context, tx *sql.Tx, data []byt
 		return gidHex, members, true, err
 	}
 
-	// Already a member (re-invite or member-add redistribution): refresh
-	// the epoch key and fill in any missing member rows.
+	// Already a member (re-invite or member-add redistribution): the sender
+	// must be a current member of this group, and an epoch advance may only
+	// be issued by the creator.
 	isMember, err := m.isGroupMember(ctx, tx, convID, selfID)
 	if err != nil {
 		return "", nil, false, err
 	}
 	if !isMember {
 		return "", nil, false, ErrNotGroupMember
+	}
+	senderIsMember, err := m.isGroupMember(ctx, tx, convID, peerID)
+	if err != nil {
+		return "", nil, false, err
+	}
+	if !senderIsMember {
+		return "", nil, false, fmt.Errorf("messenger: group invite sender %s is not a member of the group: %w", peerID, ErrNotGroupMember)
+	}
+	var currentEpoch uint64
+	if err := tx.QueryRowContext(ctx,
+		`SELECT current_epoch FROM groups WHERE conversation_id = ?`, convID).Scan(&currentEpoch); err != nil {
+		return "", nil, false, fmt.Errorf("messenger: invite current epoch: %w", err)
+	}
+	if inv.Epoch > currentEpoch {
+		creator, err := m.groupCreator(ctx, tx, convID)
+		if err != nil {
+			return "", nil, false, err
+		}
+		if peerID != creator {
+			return "", nil, false, fmt.Errorf("messenger: epoch advance in invite from non-creator %s: %w", peerID, ErrNotGroupCreator)
+		}
 	}
 	if err := m.storeGroupKey(ctx, tx, convID, inv.Epoch, inv.GroupKey); err != nil {
 		return "", nil, false, err
@@ -623,10 +688,13 @@ func (m *Messenger) applyGroupInvite(ctx context.Context, tx *sql.Tx, data []byt
 	return gidHex, members, true, err
 }
 
-// applyKeyDist processes a GroupKeyDist: this node must be a member; the
-// membership list is synchronized to exactly the advertised members (this
-// is how an exclusion propagates), and a newer epoch's key is adopted.
-func (m *Messenger) applyKeyDist(ctx context.Context, tx *sql.Tx, data []byte) (gidHex string, members []string, changed bool, err error) {
+// applyKeyDist processes a GroupKeyDist relayed over the 1-1 session with
+// peerID (the authenticated sender). Only the group creator may issue key
+// distributions: otherwise any member (or even an excluded peer relaying a
+// stale envelope) could announce an epoch+1 key with a pruned membership
+// list, take the group over and remove the creator. The creator must also
+// be present in the advertised membership.
+func (m *Messenger) applyKeyDist(ctx context.Context, tx *sql.Tx, peerID string, data []byte) (gidHex string, members []string, changed bool, err error) {
 	kd, err := group.ParseKeyDist(data)
 	if err != nil {
 		return "", nil, false, err
@@ -647,10 +715,35 @@ func (m *Messenger) applyKeyDist(ctx context.Context, tx *sql.Tx, data []byte) (
 		return "", nil, false, ErrNotGroupMember
 	}
 
+	// The sender must be a current member of the group: an excluded member
+	// keeps its local state but has no authority to redistribute keys.
+	senderIsMember, err := m.isGroupMember(ctx, tx, convID, peerID)
+	if err != nil {
+		return "", nil, false, err
+	}
+	if !senderIsMember {
+		return "", nil, false, fmt.Errorf("messenger: key distribution sender %s is not a member of the group: %w", peerID, ErrNotGroupMember)
+	}
+
 	var currentEpoch uint64
+	var creatorPeerID string
 	if err := tx.QueryRowContext(ctx,
-		`SELECT current_epoch FROM groups WHERE conversation_id = ?`, convID).Scan(&currentEpoch); err != nil {
+		`SELECT current_epoch, creator_peer_id FROM groups WHERE conversation_id = ?`, convID).
+		Scan(&currentEpoch, &creatorPeerID); err != nil {
 		return "", nil, false, fmt.Errorf("messenger: key dist current epoch: %w", err)
+	}
+	if peerID != creatorPeerID {
+		return "", nil, false, fmt.Errorf("messenger: key distribution from non-creator %s: %w", peerID, ErrNotGroupCreator)
+	}
+	creatorListed := false
+	for _, mem := range kd.Members {
+		if mem.PeerID == creatorPeerID {
+			creatorListed = true
+			break
+		}
+	}
+	if !creatorListed {
+		return "", nil, false, fmt.Errorf("messenger: key distribution drops the creator %s from the membership", creatorPeerID)
 	}
 	if kd.Epoch < currentEpoch {
 		// Stale distribution (e.g. a delayed pre-rotation copy): ignore.

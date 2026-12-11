@@ -2,13 +2,16 @@ package messenger
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
 	"errors"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 
 	"p2pchat/internal/contacts"
+	"p2pchat/internal/group"
 	"p2pchat/internal/identity"
 	"p2pchat/internal/store"
 )
@@ -529,5 +532,422 @@ func TestGroupAddMember(t *testing.T) {
 	deliver(t, ctx, net, "bob", bob)
 	if msgs := groupMessages(t, alice.m, gid); len(msgs) != 1 || msgs[0].Sender != charlie.id.PeerID() {
 		t.Fatalf("alice: history = %+v", msgs)
+	}
+}
+// --- review fixes (stage 7 code review) ----------------------------------------
+
+// memberOf builds a wire member from a real test identity (the PeerID must
+// match the Ed25519 key binding enforced by group.Member.Validate).
+func memberOf(id *identity.Identity) group.Member {
+	return group.Member{
+		PeerID:     id.PeerID(),
+		Ed25519Pub: id.Ed25519Public(),
+		X25519Pub:  id.X25519Public(),
+		Addr:       "127.0.0.1:0",
+	}
+}
+
+// sealControl seals a control payload under the 1-1 ratchet session between
+// from and to and returns the raw wire envelope (undelivered). It injects
+// adversarial control messages in the same cryptographic form a real peer
+// would produce, so only the receiver-side authorization can reject them.
+func sealControl(t *testing.T, ctx context.Context, from, to *node3, typ uint8, payload []byte) []byte {
+	t.Helper()
+	tx, err := from.m.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("begin: %v", err)
+	}
+	defer tx.Rollback() //nolint:errcheck // no-op after Commit
+	convID, err := from.m.resolveConversation(ctx, tx, to.id.PeerID())
+	if err != nil {
+		t.Fatalf("resolve conversation: %v", err)
+	}
+	state, err := from.m.loadState(ctx, tx, convID, to.id.X25519Public())
+	if err != nil {
+		t.Fatalf("load state: %v", err)
+	}
+	wireID, err := randomMsgID()
+	if err != nil {
+		t.Fatalf("wire id: %v", err)
+	}
+	hdr, sealed, err := state.Seal(envelopeContext(typ, wireID), payload)
+	if err != nil {
+		t.Fatalf("seal control: %v", err)
+	}
+	if err := from.m.saveState(ctx, tx, convID, state); err != nil {
+		t.Fatalf("save state: %v", err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("commit: %v", err)
+	}
+	return BuildEnvelope(typ, wireID, hdr, sealed)
+}
+
+func randomGroupKey(t *testing.T) []byte {
+	t.Helper()
+	k := make([]byte, 32)
+	if _, err := rand.Read(k); err != nil {
+		t.Fatalf("rand: %v", err)
+	}
+	return k
+}
+
+// TestGroupKeyDistFromNonCreatorRejected: a GroupKeyDist announcing an
+// epoch+1 key with a membership list that drops the creator must be
+// rejected unless it comes from the creator; otherwise any member could
+// take the group over. The epoch and the membership must not change.
+func TestGroupKeyDistFromNonCreatorRejected(t *testing.T) {
+	ctx, net, alice, bob, charlie := setup3(t)
+
+	gid, err := alice.m.CreateGroup(ctx, "создатель", []string{bob.id.PeerID()})
+	if err != nil {
+		t.Fatalf("CreateGroup: %v", err)
+	}
+	deliver(t, ctx, net, "bob", bob)
+	if g := findGroup(t, bob.m); g.Epoch != 0 || len(g.Members) != 2 {
+		t.Fatalf("bob: group = %+v", g)
+	}
+
+	// Bob (a member, not the creator) announces epoch 1 with a membership
+	// list that excludes the creator.
+	g, err := group.ParseGroupID(gid)
+	if err != nil {
+		t.Fatalf("ParseGroupID: %v", err)
+	}
+	kd := group.GroupKeyDist{
+		GroupID:  g,
+		Epoch:    1,
+		Members:  []group.Member{memberOf(bob.id), memberOf(charlie.id)},
+		GroupKey: randomGroupKey(t),
+	}
+	data, err := kd.Marshal()
+	if err != nil {
+		t.Fatalf("Marshal keydist: %v", err)
+	}
+	env := sealControl(t, ctx, bob, alice, TypeGroupControl, data)
+	err = alice.m.HandleEnvelope(ctx, bob.id.PeerID(), env)
+	if !errors.Is(err, ErrNotGroupCreator) {
+		t.Fatalf("HandleEnvelope(keydist from non-creator) err = %v, want %v", err, ErrNotGroupCreator)
+	}
+
+	// Epoch and membership are untouched, and the original epoch key still
+	// works: a fresh message from the creator is readable by Bob.
+	gw := findGroup(t, alice.m)
+	if gw.Epoch != 0 || len(gw.Members) != 2 {
+		t.Fatalf("alice after rejection: group = %+v", gw)
+	}
+	if _, err := alice.m.SendGroupMessage(ctx, gid, "старый ключ работает"); err != nil {
+		t.Fatalf("SendGroupMessage: %v", err)
+	}
+	deliver(t, ctx, net, "bob", bob)
+	msgs := groupMessages(t, bob.m, gid)
+	if len(msgs) != 1 || msgs[0].Body != "старый ключ работает" {
+		t.Fatalf("bob: history = %+v", msgs)
+	}
+}
+
+// TestGroupKeyDistFromKickedMemberRejected: an excluded member that kept
+// its local state must not be able to push a key distribution either — it
+// is no longer a member anywhere, so its distribution is rejected.
+func TestGroupKeyDistFromKickedMemberRejected(t *testing.T) {
+	ctx, net, alice, bob, charlie := setup3(t)
+
+	gid, err := alice.m.CreateGroup(ctx, "кик", []string{bob.id.PeerID(), charlie.id.PeerID()})
+	if err != nil {
+		t.Fatalf("CreateGroup: %v", err)
+	}
+	deliver(t, ctx, net, "bob", bob)
+	deliver(t, ctx, net, "charlie", charlie)
+
+	// The creator excludes Charlie: epoch rotates to 1, the membership of
+	// everybody else prunes to [alice, bob].
+	if err := alice.m.RemoveGroupMember(ctx, gid, charlie.id.PeerID()); err != nil {
+		t.Fatalf("RemoveGroupMember: %v", err)
+	}
+	deliver(t, ctx, net, "bob", bob)
+	gb := findGroup(t, bob.m)
+	if gb.Epoch != 1 || len(gb.Members) != 2 {
+		t.Fatalf("bob after kick: group = %+v", gb)
+	}
+
+	g, err := group.ParseGroupID(gid)
+	if err != nil {
+		t.Fatalf("ParseGroupID: %v", err)
+	}
+	kd := group.GroupKeyDist{
+		GroupID:  g,
+		Epoch:    2,
+		Members:  []group.Member{memberOf(charlie.id)},
+		GroupKey: randomGroupKey(t),
+	}
+	data, err := kd.Marshal()
+	if err != nil {
+		t.Fatalf("Marshal keydist: %v", err)
+	}
+
+	// Against the creator: Charlie is not a member anymore.
+	env := sealControl(t, ctx, charlie, alice, TypeGroupControl, data)
+	if err := alice.m.HandleEnvelope(ctx, charlie.id.PeerID(), env); !errors.Is(err, ErrNotGroupMember) {
+		t.Fatalf("alice err = %v, want %v", err, ErrNotGroupMember)
+	}
+	// Against Bob: his membership was pruned to [alice, bob] as well.
+	env = sealControl(t, ctx, charlie, bob, TypeGroupControl, data)
+	if err := bob.m.HandleEnvelope(ctx, charlie.id.PeerID(), env); !errors.Is(err, ErrNotGroupMember) {
+		t.Fatalf("bob err = %v, want %v", err, ErrNotGroupMember)
+	}
+
+	ga := findGroup(t, alice.m)
+	if ga.Epoch != 1 || len(ga.Members) != 2 {
+		t.Fatalf("alice after rejection: group = %+v", ga)
+	}
+}
+
+// TestGroupInviteFromNonMemberRejected: an invite for an already known
+// group may only be sent by a current member of it, and an epoch advance
+// inside such an invite may only come from the creator.
+func TestGroupInviteFromNonMemberRejected(t *testing.T) {
+	ctx, net, alice, bob, charlie := setup3(t)
+
+	gid, err := alice.m.CreateGroup(ctx, "приглашение", []string{bob.id.PeerID()})
+	if err != nil {
+		t.Fatalf("CreateGroup: %v", err)
+	}
+	deliver(t, ctx, net, "bob", bob)
+
+	g, err := group.ParseGroupID(gid)
+	if err != nil {
+		t.Fatalf("ParseGroupID: %v", err)
+	}
+
+	// Phase 1: Charlie (not a member at all) invites Alice into the
+	// existing group with his own key.
+	inv := group.GroupInvite{
+		GroupID:  g,
+		Epoch:    0,
+		Creator:  charlie.id.PeerID(),
+		Name:     "перехват",
+		Members:  []group.Member{memberOf(alice.id), memberOf(charlie.id)},
+		GroupKey: randomGroupKey(t),
+	}
+	data, err := inv.Marshal()
+	if err != nil {
+		t.Fatalf("Marshal invite: %v", err)
+	}
+	env := sealControl(t, ctx, charlie, alice, TypeGroupControl, data)
+	if err := alice.m.HandleEnvelope(ctx, charlie.id.PeerID(), env); !errors.Is(err, ErrNotGroupMember) {
+		t.Fatalf("invite from non-member err = %v, want %v", err, ErrNotGroupMember)
+	}
+
+	// The group is untouched: epoch 0, members [alice, bob].
+	gw := findGroup(t, alice.m)
+	if gw.Epoch != 0 || len(gw.Members) != 2 {
+		t.Fatalf("alice after rejection: group = %+v", gw)
+	}
+
+	// Phase 2: Bob (a member, not the creator) sends an invite that
+	// advances the epoch — re-keys must come from the creator only.
+	inv2 := group.GroupInvite{
+		GroupID:  g,
+		Epoch:    1,
+		Creator:  bob.id.PeerID(),
+		Name:     "эпоха",
+		Members:  []group.Member{memberOf(alice.id), memberOf(bob.id)},
+		GroupKey: randomGroupKey(t),
+	}
+	data2, err := inv2.Marshal()
+	if err != nil {
+		t.Fatalf("Marshal invite2: %v", err)
+	}
+	env = sealControl(t, ctx, bob, alice, TypeGroupControl, data2)
+	if err := alice.m.HandleEnvelope(ctx, bob.id.PeerID(), env); !errors.Is(err, ErrNotGroupCreator) {
+		t.Fatalf("epoch-advance invite from non-creator err = %v, want %v", err, ErrNotGroupCreator)
+	}
+
+	gw = findGroup(t, alice.m)
+	if gw.Epoch != 0 || len(gw.Members) != 2 {
+		t.Fatalf("alice after epoch-advance rejection: group = %+v", gw)
+	}
+}
+
+// TestIdleSyncDoesNotBurnRatchet: an empty gossip sync (both sides know the
+// same message ids) must not seal a response: the old code advanced the
+// responder's ratchet and dropped the envelope, burning a message number
+// per idle reconnect and accumulating skipped keys on the peer. After
+// repeated idle syncs the 1-1 channel must still deliver cleanly, with zero
+// skipped keys on both sides.
+func TestIdleSyncDoesNotBurnRatchet(t *testing.T) {
+	ctx, net, alice, bob, _ := setup3(t)
+
+	if _, err := alice.m.CreateGroup(ctx, "тихий синк", []string{bob.id.PeerID()}); err != nil {
+		t.Fatalf("CreateGroup: %v", err)
+	}
+	deliver(t, ctx, net, "bob", bob)
+
+	// Three idle sync rounds between the two members: nothing is missing,
+	// so no response envelope may be produced.
+	for i := 0; i < 3; i++ {
+		if err := alice.m.SyncWithPeer(ctx, bob.id.PeerID()); err != nil {
+			t.Fatalf("sync %d: %v", i, err)
+		}
+		deliver(t, ctx, net, "bob", bob)
+		deliver(t, ctx, net, "alice", alice)
+	}
+	if n := countRows(t, bob.db, "skipped_keys"); n != 0 {
+		t.Errorf("bob skipped_keys after idle syncs = %d, want 0", n)
+	}
+
+	// The 1-1 channel still works: Bob's first direct message arrives at
+	// Alice with no skipped keys (the old code would have burned a message
+	// number on the responder side and forced Alice to skip).
+	if _, err := bob.m.Send(ctx, alice.id.PeerID(), "проверка канала"); err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	deliver(t, ctx, net, "alice", alice)
+	if n := countRows(t, alice.db, "skipped_keys"); n != 0 {
+		t.Errorf("alice skipped_keys after direct message = %d, want 0", n)
+	}
+	history, err := alice.m.History(ctx, bob.id.PeerID())
+	if err != nil {
+		t.Fatalf("History: %v", err)
+	}
+	if len(history) != 1 || history[0].Body != "проверка канала" {
+		t.Fatalf("alice history = %+v", history)
+	}
+}
+
+// TestGroupControlRedeliveryIdempotent: re-delivering the same group
+// control envelope (a lost ACK makes the sender retry) must be answered
+// with an ACK, not with a ratchet error: the dedup runs on the wire id in
+// inbound_envelopes before the ratchet Open.
+func TestGroupControlRedeliveryIdempotent(t *testing.T) {
+	ctx, net, alice, bob, _ := setup3(t)
+
+	gid, err := alice.m.CreateGroup(ctx, "повтор", []string{bob.id.PeerID()})
+	if err != nil {
+		t.Fatalf("CreateGroup: %v", err)
+	}
+	invited := net.take("bob")
+	if len(invited) != 1 {
+		t.Fatalf("bob queue = %d envelopes, want 1", len(invited))
+	}
+	inviteEnv := invited[0].env
+
+	// First delivery: the group appears and Bob acknowledges.
+	if err := bob.m.HandleEnvelope(ctx, alice.id.PeerID(), inviteEnv); err != nil {
+		t.Fatalf("first delivery: %v", err)
+	}
+	acks := net.take("alice")
+	if len(acks) != 1 || acks[0].env[1] != TypeDeliveryAck {
+		t.Fatalf("alice acks after first delivery = %+v", acks)
+	}
+
+	// Second delivery of the SAME envelope (lost ACK simulation): it must
+	// succeed idempotently and produce exactly one more ACK.
+	if err := bob.m.HandleEnvelope(ctx, alice.id.PeerID(), inviteEnv); err != nil {
+		t.Fatalf("re-delivery must be idempotent, got: %v", err)
+	}
+	acks = net.take("alice")
+	if len(acks) != 1 || acks[0].env[1] != TypeDeliveryAck {
+		t.Fatalf("alice acks after re-delivery = %+v", acks)
+	}
+
+	g := findGroup(t, bob.m)
+	if g.Epoch != 0 || len(g.Members) != 2 {
+		t.Fatalf("bob: group after re-delivery = %+v", g)
+	}
+	_ = gid
+}
+
+// TestGroupSyncChunkingLargeHistory: a sync response carrying more than
+// ~70 KB of missing envelopes must be split into several sealed envelopes,
+// each within the Noise frame budget, and the receiver must assemble the
+// whole history from the chunks.
+func TestGroupSyncChunkingLargeHistory(t *testing.T) {
+	ctx, net, alice, bob, charlie := setup3(t)
+
+	gid, err := alice.m.CreateGroup(ctx, "большая история", []string{bob.id.PeerID()})
+	if err != nil {
+		t.Fatalf("CreateGroup: %v", err)
+	}
+	deliver(t, ctx, net, "bob", bob)
+
+	// Five ~15 KB messages: more than 70 KB of history in total.
+	const bodySize = 15 * 1024
+	bodies := make([]string, 5)
+	for i := range bodies {
+		bodies[i] = strings.Repeat(string(rune('a'+i)), bodySize)
+	}
+	for _, b := range bodies {
+		if _, err := alice.m.SendGroupMessage(ctx, gid, b); err != nil {
+			t.Fatalf("SendGroupMessage: %v", err)
+		}
+	}
+	deliver(t, ctx, net, "bob", bob)
+
+	// Charlie joins (creator-only membership change): he gets the epoch key
+	// but none of the history.
+	if err := alice.m.AddGroupMember(ctx, gid, charlie.id.PeerID()); err != nil {
+		t.Fatalf("AddGroupMember: %v", err)
+	}
+	deliver(t, ctx, net, "charlie", charlie)
+	deliver(t, ctx, net, "bob", bob)
+	if msgs := groupMessages(t, charlie.m, gid); len(msgs) != 0 {
+		t.Fatalf("charlie history before sync = %d messages", len(msgs))
+	}
+
+	mark := net.mark()
+	if err := charlie.m.SyncWithPeer(ctx, alice.id.PeerID()); err != nil {
+		t.Fatalf("SyncWithPeer: %v", err)
+	}
+	// Alice processes the request and answers with the missing history.
+	deliver(t, ctx, net, "alice", alice)
+	deliver(t, ctx, net, "charlie", charlie)
+
+	// Inspect the wire: Alice's answer to Charlie must arrive as several
+	// TypeGroupSyncResp envelopes, each comfortably below the Noise frame
+	// budget, together carrying the full history.
+	net.mu.Lock()
+	var respEnvelopes [][]byte
+	for _, r := range net.log[mark:] {
+		if r.src == "alice" && r.dst == "charlie" && len(r.env) > 1 && r.env[1] == TypeGroupSyncResp {
+			respEnvelopes = append(respEnvelopes, r.env)
+		}
+	}
+	net.mu.Unlock()
+	if len(respEnvelopes) < 2 {
+		t.Fatalf("sync responses = %d envelopes, want >= 2 (chunked)", len(respEnvelopes))
+	}
+	var total int
+	for _, env := range respEnvelopes {
+		if len(env) > 49*1024 {
+			t.Errorf("sync response envelope = %d bytes, want <= 49 KiB (frame budget)", len(env))
+		}
+		total += len(env)
+	}
+	if total <= 70*1024 {
+		t.Errorf("total sync response volume = %d bytes, want > 70 KiB", total)
+	}
+
+	// Charlie assembled the complete history from the chunks. The store
+	// orders messages by creation time (second granularity), so compare as
+	// a set: every distinct body must be present exactly once.
+	msgs := groupMessages(t, charlie.m, gid)
+	if len(msgs) != len(bodies) {
+		t.Fatalf("charlie history = %d messages, want %d", len(msgs), len(bodies))
+	}
+	seen := make(map[string]bool, len(bodies))
+	for _, m := range msgs {
+		if m.Sender != alice.id.PeerID() {
+			t.Fatalf("charlie message sender = %s, want %s", m.Sender, alice.id.PeerID())
+		}
+		if seen[m.Body] {
+			t.Fatalf("charlie history contains duplicate body (len %d)", len(m.Body))
+		}
+		seen[m.Body] = true
+	}
+	for _, b := range bodies {
+		if !seen[b] {
+			t.Fatalf("charlie history is missing a message body (len %d)", len(b))
+		}
 	}
 }

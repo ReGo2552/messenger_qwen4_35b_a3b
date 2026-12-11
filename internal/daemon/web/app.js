@@ -497,6 +497,7 @@ function connectWS() {
     refreshContacts();
     refreshGroups();
     if (state.activePeer) loadHistory(state.activePeer);
+    else if (state.activeGroup) loadGroupHistory(state.activeGroup);
   };
   ws.onmessage = (e) => {
     let ev;
@@ -987,14 +988,15 @@ function showMembersModal() {
         const row = el("div", "member-row");
         row.appendChild(el("span", "who", aliasFor(peer)));
         row.appendChild(el("span", "peer-sub", peer === state.peerId ? "это вы" : shortPeer(peer)));
-        if (peer !== state.peerId) {
+        // Member exclusion is creator-only (mirrors the wire-side check).
+        if (current.creator_peer_id === state.peerId && peer !== state.peerId) {
           const kick = el("button", "btn subtle danger", "Исключить");
           kick.type = "button";
           kick.addEventListener("click", async () => {
             kick.disabled = true;
             try {
               await api("/api/v1/groups/" + encodeURIComponent(gid) + "/members/" +
-                encodeURIComponent(peer), undefined, http.MethodDelete);
+                encodeURIComponent(peer), undefined, "DELETE");
               await refreshGroups();
               closeModal();
               showMembersModal();

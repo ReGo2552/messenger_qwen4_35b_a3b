@@ -41,6 +41,8 @@ import (
 	"golang.org/x/crypto/chacha20poly1305"
 	"golang.org/x/crypto/hkdf"
 	"io"
+
+	"p2pchat/internal/identity"
 )
 
 // Version is the group envelope wire format version.
@@ -75,6 +77,9 @@ var (
 	ErrBadSignature     = errors.New("group: bad author signature")
 	ErrDecrypt          = errors.New("group: decryption failed")
 	ErrEmptySender      = errors.New("group: empty sender peer id")
+	// ErrPeerIDMismatch reports that a member's PeerID does not match the
+	// PeerID derived from its Ed25519 key (identity binding violation).
+	ErrPeerIDMismatch = errors.New("group: member peer id does not match ed25519 key")
 )
 
 // GroupID is a 32-byte group identifier. It travels as raw bytes on the
@@ -120,7 +125,10 @@ type Member struct {
 	Addr       string
 }
 
-// Validate checks the member fields against the wire constraints.
+// Validate checks the member fields against the wire constraints. The
+// PeerID must be the identity binding of the advertised Ed25519 key
+// (hex of SHA-256 over the public key), so a control message cannot list
+// somebody else's key under a foreign PeerID.
 func (m Member) Validate() error {
 	if m.PeerID == "" {
 		return ErrEmptySender
@@ -130,6 +138,9 @@ func (m Member) Validate() error {
 	}
 	if len(m.Ed25519Pub) != ed25519.PublicKeySize {
 		return fmt.Errorf("group: member %s: bad ed25519 key size", m.PeerID)
+	}
+	if m.PeerID != identity.PeerIDFromEd25519(ed25519.PublicKey(m.Ed25519Pub)) {
+		return fmt.Errorf("group: member %s: %w", m.PeerID, ErrPeerIDMismatch)
 	}
 	if len(m.X25519Pub) != 32 {
 		return fmt.Errorf("group: member %s: bad x25519 key size", m.PeerID)

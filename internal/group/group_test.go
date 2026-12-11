@@ -361,12 +361,16 @@ func TestMsgKeyDerivationIsContextBound(t *testing.T) {
 func TestControlMessagesRoundTrip(t *testing.T) {
 	gid, _ := NewGroupID()
 	key := randomKey(t)
+	// Member PeerIDs must be the identity binding of the Ed25519 keys
+	// (Validate enforces PeerID == PeerIDFromEd25519(Ed25519Pub)).
+	peerA, privA := testPeer(t)
+	peerB, privB := testPeer(t)
 	members := []Member{
-		{PeerID: "aaaa", Ed25519Pub: make([]byte, 32), X25519Pub: make([]byte, 32), Addr: "10.0.0.1:8472"},
-		{PeerID: "bbbb", Ed25519Pub: bytes.Repeat([]byte{2}, 32), X25519Pub: bytes.Repeat([]byte{3}, 32), Addr: ""},
+		{PeerID: peerA, Ed25519Pub: testEdPub(t, privA), X25519Pub: make([]byte, 32), Addr: "10.0.0.1:8472"},
+		{PeerID: peerB, Ed25519Pub: testEdPub(t, privB), X25519Pub: bytes.Repeat([]byte{3}, 32), Addr: ""},
 	}
 
-	inv := GroupInvite{GroupID: gid, Epoch: 3, Creator: "creator-peer", Name: "команда", Members: members, GroupKey: key}
+	inv := GroupInvite{GroupID: gid, Epoch: 3, Creator: peerA, Name: "команда", Members: members, GroupKey: key}
 	data, err := inv.Marshal()
 	if err != nil {
 		t.Fatalf("invite Marshal: %v", err)
@@ -376,9 +380,9 @@ func TestControlMessagesRoundTrip(t *testing.T) {
 		t.Fatalf("ParseInvite: %v", err)
 	}
 	if parsed.GroupID != gid || parsed.Epoch != 3 || parsed.Name != "команда" ||
-		parsed.Creator != "creator-peer" ||
+		parsed.Creator != peerA ||
 		!bytes.Equal(parsed.GroupKey, key) || len(parsed.Members) != 2 ||
-		parsed.Members[0].PeerID != "aaaa" || parsed.Members[1].Addr != "" {
+		parsed.Members[0].PeerID != peerA || parsed.Members[1].Addr != "" {
 		t.Fatalf("invite round trip mismatch: %+v", parsed)
 	}
 
@@ -419,5 +423,50 @@ func TestControlMessagesRoundTrip(t *testing.T) {
 	badKey := GroupKeyDist{GroupID: gid, Epoch: 1, Members: members, GroupKey: make([]byte, 16)}
 	if _, err := badKey.Marshal(); err == nil {
 		t.Fatal("expected error for short group key")
+	}
+}
+
+// testEdPub returns the Ed25519 public key of a test identity as bytes.
+func testEdPub(t *testing.T, priv ed25519.PrivateKey) []byte {
+	t.Helper()
+	return priv.Public().(ed25519.PublicKey)
+}
+
+// TestMemberValidatePeerIDBinding checks that a member whose PeerID does
+// not match the PeerID derived from its Ed25519 key is rejected, so control
+// messages cannot smuggle a foreign key under another peer's id.
+func TestMemberValidatePeerIDBinding(t *testing.T) {
+	peerID, priv := testPeer(t)
+	good := Member{
+		PeerID:     peerID,
+		Ed25519Pub: testEdPub(t, priv),
+		X25519Pub:  make([]byte, 32),
+		Addr:       "10.0.0.1:1",
+	}
+	if err := good.Validate(); err != nil {
+		t.Fatalf("valid member rejected: %v", err)
+	}
+
+	// Same key, foreign PeerID.
+	mismatch := good
+	mismatch.PeerID = "deadbeef"
+	if err := mismatch.Validate(); !errors.Is(err, ErrPeerIDMismatch) {
+		t.Fatalf("Validate mismatch err = %v, want %v", err, ErrPeerIDMismatch)
+	}
+
+	// Foreign key under a valid-looking PeerID: the derived id no longer
+	// matches, so it must be rejected too.
+	_, otherPriv := testPeer(t)
+	swapped := good
+	swapped.Ed25519Pub = testEdPub(t, otherPriv)
+	if err := swapped.Validate(); !errors.Is(err, ErrPeerIDMismatch) {
+		t.Fatalf("Validate swapped key err = %v, want %v", err, ErrPeerIDMismatch)
+	}
+
+	// The binding is enforced on the wire as well: an invite carrying the
+	// mismatched member fails to marshal.
+	badInv := GroupInvite{GroupID: [GroupIDSize]byte{}, Epoch: 0, Members: []Member{mismatch}, GroupKey: randomKey(t)}
+	if _, err := badInv.Marshal(); !errors.Is(err, ErrPeerIDMismatch) {
+		t.Fatalf("Marshal mismatched member err = %v, want %v", err, ErrPeerIDMismatch)
 	}
 }

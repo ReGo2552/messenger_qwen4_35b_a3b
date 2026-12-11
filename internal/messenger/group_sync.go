@@ -9,6 +9,7 @@ import (
 
 	"p2pchat/internal/contacts"
 	"p2pchat/internal/group"
+	"p2pchat/internal/ratchet"
 )
 
 // Gossip history synchronization (stage 7B) converges every group's history
@@ -237,20 +238,45 @@ func (m *Messenger) handleGroupSyncReq(ctx context.Context, peerID string, env E
 		}
 	}
 
-	var resp []byte
-	if len(respGroups) > 0 {
-		resp, err = encodeSyncResp(respGroups)
+	// Chunk the response so every sealed TypeGroupSyncResp envelope stays
+	// well below the Noise application payload limit (MaxAppPayload = 65519
+	// bytes) with headroom for the Double Ratchet header and Noise framing.
+	// A single oversized envelope (a group message body can reach ~60 KB)
+	// still travels alone: it fits the frame limit by itself.
+	chunks := chunkSyncResp(respGroups, syncChunkLimit)
+	if len(chunks) == 0 {
+		// Nothing missing. Persist the ratchet state advanced by Open, but
+		// do NOT Seal: a no-op response must not burn a message number or
+		// accumulate skipped keys on every idle reconnect.
+		if err := m.saveState(ctx, tx, convID, state); err != nil {
+			return err
+		}
+		if err := tx.Commit(); err != nil {
+			return fmt.Errorf("messenger: commit sync noop: %w", err)
+		}
+		return nil
+	}
+
+	type sealedSync struct {
+		wireID []byte
+		hdr    ratchet.Header
+		body   []byte
+	}
+	sealedList := make([]sealedSync, 0, len(chunks))
+	for _, chunk := range chunks {
+		resp, err := encodeSyncResp([]syncRespGroup{chunk})
 		if err != nil {
 			return err
 		}
-	}
-	wireID, err := randomMsgID()
-	if err != nil {
-		return err
-	}
-	hdr, sealed, err := state.Seal(envelopeContext(TypeGroupSyncResp, wireID), resp)
-	if err != nil {
-		return fmt.Errorf("messenger: seal sync response: %w", err)
+		wireID, err := randomMsgID()
+		if err != nil {
+			return err
+		}
+		hdr, body, err := state.Seal(envelopeContext(TypeGroupSyncResp, wireID), resp)
+		if err != nil {
+			return fmt.Errorf("messenger: seal sync response: %w", err)
+		}
+		sealedList = append(sealedList, sealedSync{wireID: wireID, hdr: hdr, body: body})
 	}
 	if err := m.saveState(ctx, tx, convID, state); err != nil {
 		return err
@@ -258,15 +284,47 @@ func (m *Messenger) handleGroupSyncReq(ctx context.Context, peerID string, env E
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("messenger: commit sync response: %w", err)
 	}
-	if len(resp) == 0 {
-		// Nothing missing: skip the empty response envelope.
-		return nil
-	}
-	envelope := BuildEnvelope(TypeGroupSyncResp, wireID, hdr, sealed)
-	if err := m.sender.Send(contact.PeerID, envelope); err != nil {
-		return fmt.Errorf("messenger: send sync response to %s: %w", peerID, err)
+	for _, s := range sealedList {
+		envelope := BuildEnvelope(TypeGroupSyncResp, s.wireID, s.hdr, s.body)
+		if err := m.sender.Send(contact.PeerID, envelope); err != nil {
+			return fmt.Errorf("messenger: send sync response to %s: %w", peerID, err)
+		}
 	}
 	return nil
+}
+
+// syncChunkLimit caps the encoded size of one sync response payload. The
+// Noise application payload limit is 65519 bytes; the limit leaves room for
+// the Double Ratchet header, Noise framing and the envelope wrapper on top.
+const syncChunkLimit = 48 * 1024
+
+// chunkSyncResp splits the per-group missing-envelope lists into response
+// groups whose encoded form stays under limit. A group's envelopes are cut
+// at the limit; a single envelope larger than the limit is sent in its own
+// chunk (it still fits the frame limit on its own).
+func chunkSyncResp(respGroups []syncRespGroup, limit int) []syncRespGroup {
+	// Per-chunk overhead: response group count (2) + group id (32) +
+	// envelope count (4); per envelope: length prefix (4).
+	const groupOverhead = 2 + group.GroupIDSize + 4
+	var chunks []syncRespGroup
+	for _, rg := range respGroups {
+		cur := syncRespGroup{gid: rg.gid}
+		curSize := groupOverhead
+		for _, env := range rg.envelopes {
+			add := 4 + len(env)
+			if len(cur.envelopes) > 0 && curSize+add > limit {
+				chunks = append(chunks, cur)
+				cur = syncRespGroup{gid: rg.gid}
+				curSize = groupOverhead
+			}
+			cur.envelopes = append(cur.envelopes, env)
+			curSize += add
+		}
+		if len(cur.envelopes) > 0 {
+			chunks = append(chunks, cur)
+		}
+	}
+	return chunks
 }
 
 // isSharedGroup reports whether both this node and peerID are members of
