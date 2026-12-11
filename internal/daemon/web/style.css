@@ -566,3 +566,72 @@ label {
 @media (prefers-reduced-motion: reduce) {
   .msg { animation: none; }
 }
+/* --- groups (stage 7) ---------------------------------------------------------- */
+.sidebar-section {
+  margin-top: 10px;
+  border-top: 1px solid var(--border);
+}
+
+.section-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 12px 6px;
+}
+
+.section-title {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--text-dim);
+}
+
+.sender-name {
+  margin: 8px 0 2px 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--accent);
+}
+
+.epoch-line {
+  margin: 8px 0;
+  font-weight: 600;
+}
+
+.member-list {
+  margin: 8px 0;
+}
+
+.member-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 0;
+  border-bottom: 1px solid var(--border);
+}
+
+.member-row .who {
+  flex: 1;
+  font-weight: 600;
+}
+
+.peer-sub {
+  color: var(--text-dim);
+  font-family: var(--mono);
+  font-size: 12px;
+}
+
+.check-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 0;
+  cursor: pointer;
+}
+
+.btn.danger {
+  color: var(--err);
+}

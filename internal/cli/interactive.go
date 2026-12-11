@@ -77,7 +77,7 @@ func RunInteractive(ctx context.Context, opts Options, uiAddr string) error {
 	}
 
 	fmt.Fprintf(opts.Stdout, "Connected to daemon at %s (PeerID %s).\n", uiAddr, shortPeer(who.PeerID))
-	fmt.Fprint(opts.Stdout, "Commands: /contacts /add <invite> [alias] /chat <peer> /verify [peer] /history [peer] /help /quit\n")
+	fmt.Fprint(opts.Stdout, "Commands: /contacts /add <invite> [alias] /chat <peer> /verify [peer] /history [peer] /groups /group-create <name> <peer...> /gchat <group> /ghistory /help /quit\n")
 
 	// Event pump with automatic reconnect; prints never block the input loop.
 	go t.eventLoop(runCtx)
@@ -123,6 +123,9 @@ type interactive struct {
 	aliasMu   sync.Mutex // guards aliases
 	chatPeer  string     // resolved PeerID of the active chat, "" when none
 	chatAlias string
+	// Group chat state: exactly one of chatPeer/chatGroup is active.
+	chatGroup     string // group id of the active group chat, "" when none
+	chatGroupName string
 	// confirmPeer is the peer awaiting a yes/no verification confirmation.
 	confirmPeer string
 
@@ -133,6 +136,8 @@ func (t *interactive) prompt() {
 	label := "p2pchat"
 	if peer := t.chatPeer; peer != "" {
 		label = "chat:" + t.labelFor(peer)
+	} else if group := t.chatGroup; group != "" {
+		label = "group:" + t.chatGroupName
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -173,8 +178,20 @@ func (t *interactive) handleLine(line string) (bool, error) {
 	}
 
 	if !strings.HasPrefix(line, "/") {
-		if t.chatPeer == "" {
-			return false, errors.New("not in a chat; use /chat <peer> first (or a slash command, see /help)")
+		if t.chatPeer == "" && t.chatGroup == "" {
+			return false, errors.New("not in a chat; use /chat <peer> or /gchat <group> first (or a slash command, see /help)")
+		}
+		if t.chatGroup != "" {
+			var out struct {
+				Status string `json:"status"`
+			}
+			if err := t.client.do(context.Background(), http.MethodPost,
+				"/api/v1/groups/"+t.chatGroup+"/messages",
+				map[string]string{"body": line}, &out); err != nil {
+				return false, err
+			}
+			t.printf("(queued, status: %s) → %s", out.Status, t.chatGroupName)
+			return false, nil
 		}
 		peer := t.chatPeer
 		var out struct {
@@ -212,6 +229,41 @@ func (t *interactive) handleLine(line string) (bool, error) {
 			return false, nil
 		}
 		return false, t.cmdChat(args[0])
+	case "/groups":
+		return false, t.cmdGroups()
+	case "/group-create":
+		if len(args) < 2 {
+			return false, errors.New("usage: /group-create <name> <peer1> [peer2...]")
+		}
+		return false, t.cmdGroupCreate(args[0], args[1:])
+	case "/group-add":
+		if len(args) != 2 {
+			return false, errors.New("usage: /group-add <group> <peer>")
+		}
+		return false, t.cmdGroupAdd(args[0], args[1])
+	case "/group-kick":
+		if len(args) != 2 {
+			return false, errors.New("usage: /group-kick <group> <peer> (only the group creator)")
+		}
+		return false, t.cmdGroupKick(args[0], args[1])
+	case "/gchat":
+		if len(args) == 0 {
+			t.mu.Lock()
+			t.chatGroup, t.chatGroupName = "", ""
+			t.mu.Unlock()
+			t.printf("Left the group chat.")
+			return false, nil
+		}
+		return false, t.cmdGroupChat(args[0])
+	case "/ghistory":
+		ref := t.chatGroup
+		if len(args) > 0 {
+			ref = args[0]
+		}
+		if ref == "" {
+			return false, errors.New("usage: /ghistory [group] (or enter a group chat first)")
+		}
+		return false, t.cmdGroupHistory(ref)
 	case "/verify":
 		if len(args) == 0 && t.chatPeer == "" {
 			return false, errors.New("usage: /verify [peer] (or enter a chat first)")
@@ -245,6 +297,18 @@ func (t *interactive) printHelp() {
   /chat                 leave the current chat
   /verify [peer]        show the Safety Number and confirm it (saves verified)
   /history [peer]       show the conversation with a peer
+  /groups               list your groups (name, id, epoch, member count)
+  /group-create <name> <peer1> [peer2...]
+                        create a private group and invite the listed peers
+  /group-add <group> <peer>
+                        add a member to the group (redistributes the key)
+  /group-kick <group> <peer>
+                        exclude a member and rotate the epoch key
+                        (only the group creator can exclude others)
+  /gchat <group>        enter a group chat (id prefix or name);
+                        plain text lines are then sent to the group
+  /gchat                leave the group chat
+  /ghistory [group]     show the group chat history
   /quit                 exit the CLI`)
 }
 
@@ -330,9 +394,176 @@ func (t *interactive) cmdChat(peer string) error {
 	t.mu.Lock()
 	t.chatPeer = resolved
 	t.chatAlias = alias
+	// A 1-1 chat and a group chat are mutually exclusive.
+	t.chatGroup, t.chatGroupName = "", ""
 	t.mu.Unlock()
 	t.printf("Chatting with %s (%s). Plain lines are sent to this peer; /chat leaves.",
 		t.labelFor(resolved), shortPeer(resolved))
+	return nil
+}
+
+// --- group commands ---------------------------------------------------------
+
+type apiGroup struct {
+	GroupID string   `json:"group_id"`
+	Name    string   `json:"name"`
+	Epoch   uint64   `json:"epoch"`
+	Members []string `json:"members"`
+}
+
+type apiGroupMessage struct {
+	Body        string `json:"body"`
+	Status      string `json:"status"`
+	FromMe      bool   `json:"from_me"`
+	Sender      string `json:"sender"`
+	SenderAlias string `json:"sender_alias"`
+	CreatedAt   string `json:"created_at"`
+}
+
+func (t *interactive) listGroups() ([]apiGroup, error) {
+	var out struct {
+		Groups []apiGroup `json:"groups"`
+	}
+	if err := t.client.do(context.Background(), http.MethodGet, "/api/v1/groups", nil, &out); err != nil {
+		return nil, err
+	}
+	return out.Groups, nil
+}
+
+// resolveGroup finds a group by full id, id prefix or (unique) name.
+func (t *interactive) resolveGroup(ref string) (apiGroup, error) {
+	groups, err := t.listGroups()
+	if err != nil {
+		return apiGroup{}, err
+	}
+	var (
+		found apiGroup
+		match int
+	)
+	for _, g := range groups {
+		if g.GroupID == ref || g.Name == ref ||
+			(len(ref) >= 4 && len(g.GroupID) >= len(ref) && g.GroupID[:len(ref)] == ref) {
+			found, match = g, match+1
+		}
+	}
+	switch match {
+	case 1:
+		return found, nil
+	case 0:
+		return apiGroup{}, fmt.Errorf("group %q not found (use /groups)", ref)
+	default:
+		return apiGroup{}, fmt.Errorf("%q matches %d groups; use the group id", ref, match)
+	}
+}
+
+func (t *interactive) cmdGroups() error {
+	groups, err := t.listGroups()
+	if err != nil {
+		return err
+	}
+	if len(groups) == 0 {
+		t.printf("No groups yet. Create one with: /group-create <name> <peer1> [peer2...]")
+		return nil
+	}
+	t.printf("%-16s %-14s %-6s %s", "NAME", "GROUP", "EPOCH", "MEMBERS")
+	for _, g := range groups {
+		mark := " "
+		if g.GroupID == t.chatGroup {
+			mark = "*"
+		}
+		t.printf("%s%-16s %-14s %-6d %d", mark, g.Name, shortPeer(g.GroupID), g.Epoch, len(g.Members))
+	}
+	return nil
+}
+
+func (t *interactive) cmdGroupCreate(name string, peers []string) error {
+	var out struct {
+		GroupID string `json:"group_id"`
+	}
+	if err := t.client.do(context.Background(), http.MethodPost, "/api/v1/groups",
+		map[string]any{"name": name, "members": peers}, &out); err != nil {
+		return err
+	}
+	t.printf("✓ Group %q created (%s); invites sent to %d member(s).",
+		name, shortPeer(out.GroupID), len(peers))
+	return nil
+}
+
+func (t *interactive) cmdGroupAdd(groupRef, peer string) error {
+	g, err := t.resolveGroup(groupRef)
+	if err != nil {
+		return err
+	}
+	if err := t.client.do(context.Background(), http.MethodPost,
+		"/api/v1/groups/"+g.GroupID+"/members", map[string]string{"peer": peer}, nil); err != nil {
+		return err
+	}
+	t.printf("✓ Member %s added to group %q; the key list was redistributed.",
+		t.labelFor(peer), g.Name)
+	return nil
+}
+
+func (t *interactive) cmdGroupKick(groupRef, peer string) error {
+	g, err := t.resolveGroup(groupRef)
+	if err != nil {
+		return err
+	}
+	if err := t.client.do(context.Background(), http.MethodDelete,
+		"/api/v1/groups/"+g.GroupID+"/members/"+url.PathEscape(peer), nil, nil); err != nil {
+		return err
+	}
+	t.printf("✓ Member %s excluded from group %q; the epoch key was rotated "+
+		"and only the remaining members received it.", t.labelFor(peer), g.Name)
+	return nil
+}
+
+func (t *interactive) cmdGroupChat(ref string) error {
+	g, err := t.resolveGroup(ref)
+	if err != nil {
+		return err
+	}
+	t.mu.Lock()
+	t.chatGroup = g.GroupID
+	t.chatGroupName = g.Name
+	// A 1-1 chat and a group chat are mutually exclusive.
+	t.chatPeer, t.chatAlias = "", ""
+	t.mu.Unlock()
+	t.printf("Joined group %q (%s, epoch %d, %d members). Plain lines are sent "+
+		"to the group; /gchat leaves.", g.Name, shortPeer(g.GroupID), g.Epoch, len(g.Members))
+	return nil
+}
+
+func (t *interactive) cmdGroupHistory(ref string) error {
+	g, err := t.resolveGroup(ref)
+	if err != nil {
+		return err
+	}
+	var out struct {
+		Messages []apiGroupMessage `json:"messages"`
+	}
+	if err := t.client.do(context.Background(), http.MethodGet,
+		"/api/v1/groups/"+g.GroupID+"/history", nil, &out); err != nil {
+		return err
+	}
+	if len(out.Messages) == 0 {
+		t.printf("No messages in group %q yet.", g.Name)
+		return nil
+	}
+	t.printf("History of group %q:", g.Name)
+	for _, m := range out.Messages {
+		who := m.SenderAlias
+		if who == "" {
+			who = t.labelFor(m.Sender)
+		}
+		if m.Sender == t.peerID {
+			who = "me"
+		}
+		status := ""
+		if m.FromMe && m.Status != "" {
+			status = " [" + m.Status + "]"
+		}
+		t.printf("  [%s]: %s%s", who, m.Body, status)
+	}
 	return nil
 }
 
@@ -470,6 +701,21 @@ func (t *interactive) printEvent(ev daemon.Event) {
 			note = "verified"
 		}
 		t.printf("\n• contact %s %s", name, note)
+	case daemon.EventGroupMessage:
+		// Group messages carry the author in PeerID/Alias.
+		if ev.GroupID != "" && ev.GroupID == t.chatGroup {
+			t.printf("\n[%s]: %s", name, ev.Body)
+		} else {
+			t.printf("\n📨 group %s: [%s] %s", shortPeer(ev.GroupID), name, ev.Body)
+		}
+	case daemon.EventGroupUpdated:
+		// Membership/epoch changes refresh the group list silently; the
+		// active group chat keeps working — messages from excluded members
+		// simply never arrive (their epoch key was not rotated to us).
+		if ev.GroupID != "" && ev.GroupID == t.chatGroup {
+			t.printf("\n• group %s: membership updated (%d members)",
+				t.chatGroupName, len(ev.Members))
+		}
 	}
 }
 

@@ -20,6 +20,13 @@ const state = {
   peerId: "",
   contacts: [],
   activePeer: "",
+  // Group chat state (mutually exclusive with activePeer).
+  groups: [],
+  activeGroup: "",     // group id of the open group chat, "" when none
+  activeGroupName: "",
+  groupEpoch: 0,
+  groupMemberCount: 0,
+  seenGroupMsgIds: new Set(),
   ws: null,
   wsRetry: 0,
   wsTimer: 0,
@@ -50,10 +57,12 @@ function shortPeer(id) {
 
 // --- API ------------------------------------------------------------------------
 
-async function api(path, body) {
-  const opts = { headers: { Authorization: "Bearer " + state.token } };
+async function api(path, body, method) {
+  const opts = {
+    headers: { Authorization: "Bearer " + state.token },
+    method: method || (body !== undefined ? "POST" : "GET"),
+  };
   if (body !== undefined) {
-    opts.method = "POST";
     opts.headers["Content-Type"] = "application/json";
     opts.body = JSON.stringify(body);
   }
@@ -96,6 +105,9 @@ function logout(message) {
   state.peerId = "";
   state.contacts = [];
   state.activePeer = "";
+  state.groups = [];
+  state.activeGroup = "";
+  state.activeGroupName = "";
   sessionStorage.removeItem("p2pchat.token");
   showLogin(message || "");
 }
@@ -141,6 +153,7 @@ async function enterApp() {
   $("me-peer").title = "Ваш PeerID: " + state.peerId;
   $("me-avatar").textContent = state.peerId.slice(0, 1);
   await refreshContacts();
+  await refreshGroups();
   connectWS();
 }
 
@@ -236,12 +249,17 @@ function verifiedBadge() {
 
 async function openChat(peer) {
   state.activePeer = peer;
+  state.activeGroup = "";
+  state.activeGroupName = "";
   state.seenMsgIds = new Set();
   state.historyDirty = false;
   state.typingUntil = 0;
   clearTimeout(state.typingTimer);
   document.body.dataset.view = "chat";
   renderContacts();
+  renderGroups();
+  $("btn-members").hidden = true;
+  $("btn-safety").hidden = false;
 
   const c = contactByPeer(peer);
   const name = c && c.alias ? c.alias : shortPeer(peer);
@@ -378,11 +396,25 @@ function appendLive(peer, m) {
 async function sendMessage() {
   const input = $("msg-input");
   const text = input.value.replace(/\s+$/, "");
-  if (!text || !state.activePeer) return;
+  if (!text || (!state.activePeer && !state.activeGroup)) return;
   hide("send-error");
   input.value = "";
   autoResize();
   try {
+    if (state.activeGroup) {
+      const gres = await api("/api/v1/groups/" + encodeURIComponent(state.activeGroup) + "/messages",
+        { body: text });
+      // The WS echo of this send may already have been rendered; dedup by
+      // msg id makes exactly one bubble appear either way.
+      appendGroupLive({
+        body: text,
+        from_me: true,
+        status: "pending",
+        msg_id: gres.msg_id || "",
+        created_at: new Date().toISOString(),
+      });
+      return;
+    }
     const res = await api("/api/v1/messages", { to: state.activePeer, body: text });
     // The WS echo of this send may already have been rendered; dedup by
     // msg id makes exactly one bubble appear either way.
@@ -437,6 +469,8 @@ function maybeSendTyping() {
 }
 
 $("btn-back").addEventListener("click", () => {
+  state.activeGroup = "";
+  state.activeGroupName = "";
   document.body.dataset.view = "list";
 });
 
@@ -461,6 +495,7 @@ function connectWS() {
     setConn("online");
     // Catch up on anything that happened while the socket was down.
     refreshContacts();
+    refreshGroups();
     if (state.activePeer) loadHistory(state.activePeer);
   };
   ws.onmessage = (e) => {
@@ -545,6 +580,26 @@ function handleEvent(ev) {
       refreshContacts();
       if (ev.peer_id === state.activePeer) updateChatSub();
       break;
+    case "group_message": {
+      if (ev.group_id && ev.group_id === state.activeGroup) {
+        appendGroupLive({
+          body: ev.body || "",
+          from_me: !!ev.from_me,
+          status: "pending",
+          msg_id: ev.msg_id || "",
+          sender: ev.peer_id || "",
+          created_at: ev.time || new Date().toISOString(),
+        });
+      } else {
+        // Keep the sidebar fresh even for background groups.
+        refreshGroups();
+      }
+      break;
+    }
+    case "group_updated":
+      refreshGroups();
+      if (ev.group_id && ev.group_id === state.activeGroup) updateGroupSub();
+      break;
   }
 }
 
@@ -616,6 +671,348 @@ function showTyping(peer) {
     state.typingUntil = 0;
     if (peer === state.activePeer) updateChatSub();
   }, TYPING_SHOW_MS);
+}
+
+// --- groups ---------------------------------------------------------------------------
+
+function aliasFor(peer) {
+  const c = contactByPeer(peer);
+  if (c && c.alias) return c.alias;
+  if (peer === state.peerId) return "вы";
+  return shortPeer(peer);
+}
+
+function groupById(gid) {
+  return state.groups.find((g) => g.group_id === gid) || null;
+}
+
+async function refreshGroups() {
+  let data;
+  try {
+    data = await api("/api/v1/groups");
+    state.groups = data.groups || [];
+  } catch (err) {
+    if (err.message !== "unauthorized") {
+      // Group failures must not break the contact list; the sidebar just
+      // keeps its last known state.
+    }
+    return;
+  }
+  renderGroups();
+  const g = groupById(state.activeGroup);
+  if (g) {
+    state.groupEpoch = g.epoch;
+    state.groupMemberCount = g.members ? g.members.length : 0;
+    updateGroupSub();
+  }
+}
+
+function renderGroups() {
+  const list = $("groups");
+  list.replaceChildren();
+  for (const g of state.groups) {
+    list.appendChild(groupItem(g));
+  }
+  if (state.groups.length === 0) show("groups-empty");
+  else hide("groups-empty");
+}
+
+function groupItem(g) {
+  const li = el("li");
+  const btn = el("button", "contact-item");
+  btn.type = "button";
+  btn.dataset.group = g.group_id;
+  if (g.group_id === state.activeGroup) {
+    btn.classList.add("active");
+    btn.setAttribute("aria-current", "true");
+  }
+
+  const avatar = el("span", "avatar group-avatar");
+  avatar.setAttribute("aria-hidden", "true");
+  avatar.textContent = (g.name || "?").slice(0, 1);
+
+  const body = el("span", "contact-body");
+  const nameRow = el("span", "contact-name");
+  nameRow.appendChild(el("span", "name", g.name || shortPeer(g.group_id)));
+  body.appendChild(nameRow);
+  const memberCount = g.members ? g.members.length : 0;
+  body.appendChild(el("span", "contact-sub",
+    memberCount + " " + pluralMembers(memberCount) + " · эпоха " + g.epoch));
+
+  btn.appendChild(avatar);
+  btn.appendChild(body);
+  btn.addEventListener("click", () => openGroupChat(g.group_id));
+  li.appendChild(btn);
+  return li;
+}
+
+function pluralMembers(n) {
+  const mod10 = n % 10;
+  const mod100 = n % 100;
+  if (mod10 === 1 && mod100 !== 11) return "участник";
+  if (mod10 >= 2 && mod10 <= 4 && (mod100 < 12 || mod100 > 14)) return "участника";
+  return "участников";
+}
+
+async function openGroupChat(gid) {
+  const g = groupById(gid);
+  if (!g) return;
+  state.activeGroup = gid;
+  state.activeGroupName = g.name || shortPeer(gid);
+  state.groupEpoch = g.epoch;
+  state.groupMemberCount = g.members ? g.members.length : 0;
+  state.activePeer = "";
+  state.seenGroupMsgIds = new Set();
+  state.historyDirty = false;
+  document.body.dataset.view = "chat";
+  renderContacts();
+  renderGroups();
+  $("btn-members").hidden = false;
+  $("btn-safety").hidden = true;
+
+  $("chat-name").textContent = state.activeGroupName;
+  $("chat-avatar").textContent = state.activeGroupName.slice(0, 1);
+  updateGroupSub();
+  hide("messages-error");
+  hide("send-error");
+  hide("chat-placeholder");
+  show("chat-pane");
+
+  await loadGroupHistory(gid);
+}
+
+function updateGroupSub() {
+  const sub = $("chat-sub");
+  sub.classList.remove("typing");
+  sub.textContent = state.groupMemberCount + " " + pluralMembers(state.groupMemberCount) +
+    " · эпоха ключа " + state.groupEpoch;
+}
+
+async function loadGroupHistory(gid) {
+  const box = $("messages");
+  state.historyLoading = true;
+  state.historyDirty = false;
+  box.replaceChildren();
+  box.appendChild(el("div", "msg-loading", "Загрузка истории"));
+  try {
+    const data = await api("/api/v1/groups/" + encodeURIComponent(gid) + "/history");
+    if (gid !== state.activeGroup) {
+      state.historyLoading = false;
+      return;
+    }
+    box.replaceChildren();
+    state.seenGroupMsgIds = new Set();
+    for (const m of data.messages || []) {
+      box.appendChild(groupMessageEl(m));
+      if (m.msg_id) state.seenGroupMsgIds.add(m.msg_id);
+    }
+    updateMessagesEmpty();
+    scrollMessages();
+    hide("messages-error");
+  } catch (err) {
+    if (err.message !== "unauthorized") {
+      box.replaceChildren();
+      $("messages-error").textContent = err.message;
+      show("messages-error");
+    }
+  }
+  state.historyLoading = false;
+  if (state.historyDirty && gid === state.activeGroup) {
+    await loadGroupHistory(gid);
+  }
+}
+
+// groupMessageEl renders one group bubble with the author's name above it.
+// Every string goes through textContent — never innerHTML.
+function groupMessageEl(m) {
+  const wrap = el("div", "msg " + (m.from_me ? "from-me" : "from-them"));
+  if (m.msg_id) wrap.dataset.msgId = m.msg_id;
+  if (!m.from_me) {
+    const senderName = m.sender_alias || aliasFor(m.sender || "");
+    wrap.appendChild(el("div", "sender-name", senderName));
+  }
+  wrap.appendChild(el("div", "bubble", m.body));
+  const meta = el("div", "meta");
+  meta.appendChild(el("span", "time", formatTime(m.created_at)));
+  wrap.appendChild(meta);
+  return wrap;
+}
+
+function appendGroupLive(m) {
+  if (!state.activeGroup) return;
+  if (m.msg_id) {
+    if (state.seenGroupMsgIds.has(m.msg_id)) return;
+    state.seenGroupMsgIds.add(m.msg_id);
+  }
+  if (state.historyLoading) {
+    state.historyDirty = true;
+    return;
+  }
+  $("messages").appendChild(groupMessageEl(m));
+  updateMessagesEmpty();
+  scrollMessages();
+}
+
+function showCreateGroupModal() {
+  if (state.contacts.length === 0) {
+    openModal("Создать группу", (body) => {
+      body.appendChild(el("p", "hint", "Сначала добавьте хотя бы один контакт — группу можно создать только с участниками из контактов."));
+    });
+    return;
+  }
+  openModal("Создать группу", (body) => {
+    const form = el("form");
+
+    const nameField = el("div", "field");
+    const nameLabel = el("label", null, "Название группы");
+    nameLabel.htmlFor = "group-name";
+    const nameInput = el("input");
+    nameInput.id = "group-name";
+    nameInput.maxLength = 64;
+    nameInput.required = true;
+    nameField.appendChild(nameLabel);
+    nameField.appendChild(nameInput);
+
+    const membersField = el("div", "field");
+    membersField.appendChild(el("label", null, "Участники"));
+    for (const c of state.contacts) {
+      const row = el("label", "check-row");
+      const cb = el("input");
+      cb.type = "checkbox";
+      cb.value = c.peer_id;
+      row.appendChild(cb);
+      row.appendChild(el("span", null, c.alias || shortPeer(c.peer_id)));
+      membersField.appendChild(row);
+    }
+
+    const err = el("p", "error");
+    err.hidden = true;
+    const submit = el("button", "btn primary", "Создать");
+    submit.type = "submit";
+    const actions = el("div", "modal-actions");
+    actions.appendChild(submit);
+
+    form.appendChild(nameField);
+    form.appendChild(membersField);
+    form.appendChild(err);
+    form.appendChild(actions);
+    body.appendChild(form);
+
+    form.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      err.hidden = true;
+      const members = Array.from(membersField.querySelectorAll("input:checked"))
+        .map((cb) => cb.value);
+      if (members.length === 0) {
+        err.textContent = "Отметьте хотя бы одного участника.";
+        err.hidden = false;
+        return;
+      }
+      submit.disabled = true;
+      try {
+        const res = await api("/api/v1/groups", {
+          name: nameInput.value.trim(),
+          members: members,
+        });
+        closeModal();
+        await refreshGroups();
+        openGroupChat(res.group_id);
+      } catch (err2) {
+        if (err2.message === "unauthorized") return;
+        err.textContent = err2.message;
+        err.hidden = false;
+      } finally {
+        submit.disabled = false;
+      }
+    });
+  });
+}
+
+// showMembersModal manages the open group's membership: the epoch line,
+// add-member checkboxes and per-member exclusion (creator-only on the wire).
+function showMembersModal() {
+  const gid = state.activeGroup;
+  const g = groupById(gid);
+  if (!g) return;
+  openModal("Участники группы «" + (g.name || shortPeer(gid)) + "»", (body) => {
+    body.appendChild(el("p", "epoch-line", "Текущая эпоха ключа: " + g.epoch));
+    body.appendChild(el("p", "hint",
+      "При исключении участника ключ группы ротируется: новый ключ получают только оставшиеся участники."));
+
+    const memberList = el("div", "member-list");
+    body.appendChild(memberList);
+
+    const err = el("p", "error");
+    err.hidden = true;
+
+    const addField = el("div", "field");
+    addField.appendChild(el("label", null, "Добавить участника"));
+    const addSelect = el("select");
+    for (const c of state.contacts) {
+      const opt = el("option", null, c.alias || shortPeer(c.peer_id));
+      opt.value = c.peer_id;
+      addSelect.appendChild(opt);
+    }
+    addField.appendChild(addSelect);
+    const addBtn = el("button", "btn primary", "Добавить");
+    addBtn.type = "button";
+    addBtn.addEventListener("click", async () => {
+      if (!addSelect.value) return;
+      addBtn.disabled = true;
+      try {
+        await api("/api/v1/groups/" + encodeURIComponent(gid) + "/members",
+          { peer: addSelect.value });
+        await refreshGroups();
+        closeModal();
+        showMembersModal();
+      } catch (e) {
+        if (e.message !== "unauthorized") {
+          err.textContent = e.message;
+          err.hidden = false;
+        }
+      } finally {
+        addBtn.disabled = false;
+      }
+    });
+    addField.appendChild(addBtn);
+
+    body.appendChild(addField);
+    body.appendChild(err);
+
+    function renderMembers() {
+      const current = groupById(gid);
+      if (!current) return;
+      memberList.replaceChildren();
+      for (const peer of current.members || []) {
+        const row = el("div", "member-row");
+        row.appendChild(el("span", "who", aliasFor(peer)));
+        row.appendChild(el("span", "peer-sub", peer === state.peerId ? "это вы" : shortPeer(peer)));
+        if (peer !== state.peerId) {
+          const kick = el("button", "btn subtle danger", "Исключить");
+          kick.type = "button";
+          kick.addEventListener("click", async () => {
+            kick.disabled = true;
+            try {
+              await api("/api/v1/groups/" + encodeURIComponent(gid) + "/members/" +
+                encodeURIComponent(peer), undefined, http.MethodDelete);
+              await refreshGroups();
+              closeModal();
+              showMembersModal();
+            } catch (e) {
+              if (e.message !== "unauthorized") {
+                err.textContent = e.message;
+                err.hidden = false;
+              }
+              kick.disabled = false;
+            }
+          });
+          row.appendChild(kick);
+        }
+        memberList.appendChild(row);
+      }
+    }
+    renderMembers();
+  });
 }
 
 // --- modals ------------------------------------------------------------------------------
@@ -840,5 +1237,7 @@ function showSafetyModal() {
 $("btn-invite").addEventListener("click", showInviteModal);
 $("btn-add").addEventListener("click", showAddContactModal);
 $("btn-safety").addEventListener("click", showSafetyModal);
+$("btn-group-create").addEventListener("click", showCreateGroupModal);
+$("btn-members").addEventListener("click", showMembersModal);
 
 boot();

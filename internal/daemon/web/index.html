@@ -36,6 +36,14 @@
       <ul id="contacts" class="contacts"></ul>
       <p id="contacts-empty" class="empty" hidden>Контактов пока нет. Добавьте контакт по invite-строке.</p>
       <p id="contacts-error" class="error pad" role="alert" hidden></p>
+      <div class="sidebar-section">
+        <header class="section-header">
+          <h3 class="section-title">Группы</h3>
+          <button id="btn-group-create" class="btn subtle" type="button">Создать группу</button>
+        </header>
+        <ul id="groups" class="contacts"></ul>
+        <p id="groups-empty" class="empty" hidden>Групп пока нет. Создайте первую.</p>
+      </div>
     </aside>
 
     <main class="chat" aria-label="Чат">
@@ -51,6 +59,7 @@
             <p id="chat-sub" class="sub"></p>
           </div>
           <button id="btn-safety" class="btn subtle" type="button">Safety Number</button>
+          <button id="btn-members" class="btn subtle" type="button" hidden>Участники</button>
         </header>
         <div id="messages" class="messages" role="log" aria-label="Сообщения диалога"></div>
         <p id="messages-empty" class="empty center" hidden>Сообщений пока нет. Напишите первое.</p>

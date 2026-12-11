@@ -247,11 +247,14 @@ func (s *Server) OnRead(peerID string, msgID []byte) {
 }
 
 // OnGroupMessage implements messenger.Observer: group chat messages (direct
-// or gossip-synced) are pushed to connected clients.
+// or gossip-synced) are pushed to connected clients. The author is carried
+// in PeerID/Alias so group bubbles can attribute the message.
 func (s *Server) OnGroupMessage(groupID string, msg messenger.Message) {
 	s.hub.broadcast(Event{
 		Type:    EventGroupMessage,
 		GroupID: groupID,
+		PeerID:  msg.Sender,
+		Alias:   s.aliasOf(msg.Sender),
 		Body:    msg.Body,
 		MsgID:   msg.MsgID,
 		FromMe:  msg.FromMe,
@@ -259,11 +262,11 @@ func (s *Server) OnGroupMessage(groupID string, msg messenger.Message) {
 	})
 }
 
-// OnGroupMembersChanged implements messenger.Observer: membership changes
-// are pushed so clients can refresh their group lists.
+// OnGroupMembersChanged implements messenger.Observer: membership and epoch
+// changes are pushed so clients can refresh their group lists.
 func (s *Server) OnGroupMembersChanged(groupID string, members []string) {
 	s.hub.broadcast(Event{
-		Type:    EventGroupMembers,
+		Type:    EventGroupUpdated,
 		GroupID: groupID,
 		Members: members,
 		Time:    time.Now().UTC().Format(time.RFC3339),

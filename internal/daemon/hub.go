@@ -26,8 +26,8 @@ const (
 	EventContact = "contact"
 	// EventGroupMessage is a freshly stored group chat message.
 	EventGroupMessage = "group_message"
-	// EventGroupMembers reports a group membership change.
-	EventGroupMembers = "group_members"
+	// EventGroupUpdated reports a group membership or epoch change.
+	EventGroupUpdated = "group_updated"
 )
 
 // Event is one JSON object pushed to every connected local client. The

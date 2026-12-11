@@ -15,6 +15,7 @@ import (
 	"p2pchat/internal/contacts"
 	"p2pchat/internal/identity"
 	"p2pchat/internal/invite"
+	"p2pchat/internal/messenger"
 	"p2pchat/internal/safety"
 )
 
@@ -36,6 +37,12 @@ func (s *Server) routes() *http.ServeMux {
 	mux.HandleFunc("GET /api/v1/invite", s.authed(s.handleInvite))
 	mux.HandleFunc("GET /api/v1/events", s.authed(s.handleEvents))
 	mux.HandleFunc("GET /api/v1/presence", s.authed(s.handlePresence))
+	mux.HandleFunc("GET /api/v1/groups", s.authed(s.handleListGroups))
+	mux.HandleFunc("POST /api/v1/groups", s.authed(s.handleCreateGroup))
+	mux.HandleFunc("POST /api/v1/groups/{id}/members", s.authed(s.handleAddGroupMember))
+	mux.HandleFunc("DELETE /api/v1/groups/{id}/members/{peer}", s.authed(s.handleRemoveGroupMember))
+	mux.HandleFunc("GET /api/v1/groups/{id}/history", s.authed(s.handleGroupHistory))
+	mux.HandleFunc("POST /api/v1/groups/{id}/messages", s.authed(s.handleSendGroupMessage))
 
 	webFS, err := fs.Sub(webAssets, "web")
 	if err != nil {
@@ -118,6 +125,38 @@ type peerReq struct {
 type verifyReq struct {
 	Peer     string `json:"peer"`
 	Verified bool   `json:"verified"`
+}
+
+// --- group request/response shapes ----------------------------------------
+
+type groupJSON struct {
+	GroupID string   `json:"group_id"`
+	Name    string   `json:"name"`
+	Epoch   uint64   `json:"epoch"`
+	Members []string `json:"members"`
+}
+
+type createGroupReq struct {
+	Name    string   `json:"name"`
+	Members []string `json:"members"`
+}
+
+type groupMemberReq struct {
+	Peer string `json:"peer"`
+}
+
+type groupMessageReq struct {
+	Body string `json:"body"`
+}
+
+type groupMessageJSON struct {
+	Body        string `json:"body"`
+	Status      string `json:"status"`
+	FromMe      bool   `json:"from_me"`
+	Sender      string `json:"sender"`
+	SenderAlias string `json:"sender_alias"`
+	MsgID       string `json:"msg_id,omitempty"`
+	CreatedAt   string `json:"created_at"`
 }
 
 // --- handlers --------------------------------------------------------------
@@ -390,6 +429,164 @@ func (s *Server) handlePresence(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"presence": out})
+}
+
+// --- group handlers ----------------------------------------------------------
+
+// handleListGroups returns every group this node is a member of.
+func (s *Server) handleListGroups(w http.ResponseWriter, r *http.Request) {
+	groups, err := s.msg.ListGroups(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	out := make([]groupJSON, 0, len(groups))
+	for _, g := range groups {
+		out = append(out, groupJSON{
+			GroupID: g.GroupID,
+			Name:    g.Name,
+			Epoch:   g.Epoch,
+			Members: g.Members,
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"groups": out})
+}
+
+// handleCreateGroup creates a private group and invites the listed members.
+func (s *Server) handleCreateGroup(w http.ResponseWriter, r *http.Request) {
+	var req createGroupReq
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON body: "+err.Error())
+		return
+	}
+	if strings.TrimSpace(req.Name) == "" {
+		writeErr(w, http.StatusBadRequest, "group name is required")
+		return
+	}
+	members := make([]string, 0, len(req.Members))
+	for _, ref := range req.Members {
+		peer, err := s.resolvePeer(r, ref)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		members = append(members, peer)
+	}
+	groupID, err := s.msg.CreateGroup(r.Context(), req.Name, members)
+	if err != nil {
+		writeErr(w, http.StatusUnprocessableEntity, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]string{"group_id": groupID})
+}
+
+// handleAddGroupMember adds a member to the group; the membership list and
+// the current epoch key are redistributed to everybody.
+func (s *Server) handleAddGroupMember(w http.ResponseWriter, r *http.Request) {
+	var req groupMemberReq
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON body: "+err.Error())
+		return
+	}
+	peer, err := s.resolvePeer(r, req.Peer)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	groupID := r.PathValue("id")
+	if err := s.msg.AddGroupMember(r.Context(), groupID, peer); err != nil {
+		writeErr(w, groupAPIErrorStatus(err), err.Error())
+		return
+	}
+	writeJSON(w, http.StatusAccepted, map[string]string{"group_id": groupID, "peer_id": peer})
+}
+
+// handleRemoveGroupMember removes (excludes) a member; the epoch key is
+// rotated and only the remaining members receive the new key.
+func (s *Server) handleRemoveGroupMember(w http.ResponseWriter, r *http.Request) {
+	groupID := r.PathValue("id")
+	peer, err := s.resolvePeer(r, r.PathValue("peer"))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := s.msg.RemoveGroupMember(r.Context(), groupID, peer); err != nil {
+		writeErr(w, groupAPIErrorStatus(err), err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"group_id": groupID, "removed_peer_id": peer})
+}
+
+// handleGroupHistory returns the group conversation with sender attribution.
+func (s *Server) handleGroupHistory(w http.ResponseWriter, r *http.Request) {
+	groupID := r.PathValue("id")
+	msgs, err := s.msg.GroupHistory(r.Context(), groupID)
+	if err != nil {
+		writeErr(w, groupAPIErrorStatus(err), err.Error())
+		return
+	}
+	aliases := s.aliasMap(r)
+	out := make([]groupMessageJSON, 0, len(msgs))
+	for _, m := range msgs {
+		out = append(out, groupMessageJSON{
+			Body:        m.Body,
+			Status:      m.Status,
+			FromMe:      m.FromMe,
+			Sender:      m.Sender,
+			SenderAlias: aliases[m.Sender],
+			MsgID:       m.MsgID,
+			CreatedAt:   m.CreatedAt,
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"group_id": groupID, "messages": out})
+}
+
+// handleSendGroupMessage seals and fans a group message out to the members.
+func (s *Server) handleSendGroupMessage(w http.ResponseWriter, r *http.Request) {
+	var req groupMessageReq
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON body: "+err.Error())
+		return
+	}
+	groupID := r.PathValue("id")
+	msgID, err := s.msg.SendGroupMessage(r.Context(), groupID, req.Body)
+	if err != nil {
+		writeErr(w, groupAPIErrorStatus(err), err.Error())
+		return
+	}
+	writeJSON(w, http.StatusAccepted, map[string]string{
+		"group_id": groupID,
+		"msg_id":   hex.EncodeToString(msgID),
+		"status":   "pending",
+	})
+}
+
+// groupAPIErrorStatus maps messenger group errors onto HTTP statuses.
+func groupAPIErrorStatus(err error) int {
+	switch {
+	case errors.Is(err, messenger.ErrGroupNotFound), errors.Is(err, messenger.ErrNotGroupMember):
+		return http.StatusNotFound
+	case errors.Is(err, messenger.ErrNotGroupCreator):
+		return http.StatusForbidden
+	case errors.Is(err, contacts.ErrNotFound):
+		return http.StatusBadRequest
+	default:
+		return http.StatusUnprocessableEntity
+	}
+}
+
+// aliasMap builds a PeerID -> alias cache for sender attribution in group
+// history (best effort: unknown senders get an empty alias).
+func (s *Server) aliasMap(r *http.Request) map[string]string {
+	list, err := contacts.List(r.Context(), s.db)
+	if err != nil {
+		return map[string]string{}
+	}
+	out := make(map[string]string, len(list))
+	for _, c := range list {
+		out[c.PeerID] = c.Alias
+	}
+	return out
 }
 
 // --- helpers ----------------------------------------------------------------

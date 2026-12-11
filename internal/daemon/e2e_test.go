@@ -417,3 +417,290 @@ func TestEndToEndKeySubstitutionRejected(t *testing.T) {
 		t.Fatalf("presence after key substitution: %+v", p.Presence)
 	}
 }
+
+// --- group chats over the API (stage 7) ---------------------------------------
+
+type groupCreatedOut struct {
+	GroupID string `json:"group_id"`
+}
+
+type groupsListOut struct {
+	Groups []groupJSON `json:"groups"`
+}
+
+type groupMsgOut struct {
+	GroupID string `json:"group_id"`
+	MsgID   string `json:"msg_id"`
+	Status  string `json:"status"`
+}
+
+type groupHistOut struct {
+	GroupID  string            `json:"group_id"`
+	Messages []groupMessageJSON `json:"messages"`
+}
+
+func apiDelete(t *testing.T, srv *Server, path string, out any) *http.Response {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodDelete, apiURL(srv, path), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+testToken)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("DELETE %s: %v", path, err)
+	}
+	if out != nil {
+		return resp
+	}
+	return resp
+}
+
+// startE2ETrio starts alice, bob and charlie with full API servers and WS
+// subscriptions and exchanges invites so all three trust each other.
+func startE2ETrio(t *testing.T) (alice, bob, charlie *e2ePeer) {
+	t.Helper()
+	mk := func(name string) *e2ePeer {
+		id, db, msg, n, srv := startPeer(t, name)
+		return &e2ePeer{name: name, id: id, db: db, msg: msg, node: n, srv: srv,
+			events: subscribeEvents(t, srv)}
+	}
+	alice, bob, charlie = mk("alice"), mk("bob"), mk("charlie")
+	peers := []*e2ePeer{alice, bob, charlie}
+	for _, a := range peers {
+		for _, b := range peers {
+			if a == b {
+				continue
+			}
+			inv, err := invite.Generate(a.id, a.node.Addr())
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp := apiPost(t, b.srv, "/api/v1/contacts", map[string]string{
+				"invite": inv, "alias": a.name,
+			}, contactJSON{})
+			if resp.StatusCode != http.StatusCreated {
+				t.Fatalf("%s add %s: status %d", b.name, a.name, resp.StatusCode)
+			}
+			resp.Body.Close()
+		}
+	}
+	return alice, bob, charlie
+}
+
+// waitAllOnline waits until every pair of the trio reports each other online.
+func waitAllOnline(t *testing.T, peers ...*e2ePeer) {
+	t.Helper()
+	waitCond(t, 20*time.Second, "all trio sessions up", func() bool {
+		for _, a := range peers {
+			for _, b := range peers {
+				if a != b && !a.node.IsOnline(b.peerID()) {
+					return false
+				}
+			}
+		}
+		return true
+	})
+}
+
+func groupMembersSet(members []string) map[string]bool {
+	out := make(map[string]bool, len(members))
+	for _, m := range members {
+		out[m] = true
+	}
+	return out
+}
+
+// TestEndToEndGroups drives private group chats through the local API of
+// three full daemons: creation, three-way exchange, offline gossip delivery
+// (Charlie receives Alice's message through Bob after both went through an
+// offline phase), and member exclusion with epoch rotation — including the
+// excluded member receiving the raw envelope through gossip yet being unable
+// to decrypt the new epoch.
+func TestEndToEndGroups(t *testing.T) {
+	alice, bob, charlie := startE2ETrio(t)
+	waitAllOnline(t, alice, bob, charlie)
+
+	// --- creation ---------------------------------------------------------
+	resp := apiPost(t, alice.srv, "/api/v1/groups", map[string]any{
+		"name":    "друзья",
+		"members": []string{bob.name, charlie.name},
+	}, groupCreatedOut{})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create group: status %d", resp.StatusCode)
+	}
+	gid := decode[groupCreatedOut](t, resp).GroupID
+	if gid == "" {
+		t.Fatal("empty group_id")
+	}
+
+	// Invite delivery through the P2P layer: both invitees list the group.
+	for _, p := range []*e2ePeer{bob, charlie} {
+		list := decode[groupsListOut](t, apiGet(t, p.srv, "/api/v1/groups", nil))
+		if len(list.Groups) != 1 {
+			t.Fatalf("%s: groups = %+v", p.name, list.Groups)
+		}
+		g := list.Groups[0]
+		if g.Name != "друзья" || g.Epoch != 0 {
+			t.Fatalf("%s: group = %+v", p.name, g)
+		}
+		set := groupMembersSet(g.Members)
+		for _, want := range []string{alice.peerID(), bob.peerID(), charlie.peerID()} {
+			if !set[want] {
+				t.Fatalf("%s: member %s missing: %v", p.name, want, g.Members)
+			}
+		}
+	}
+
+	// --- three-way exchange -------------------------------------------------
+	resp = apiPost(t, alice.srv, "/api/v1/groups/"+gid+"/messages", map[string]string{
+		"body": "всем привет",
+	}, groupMsgOut{})
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("group send: status %d", resp.StatusCode)
+	}
+	sentID := decode[groupMsgOut](t, resp).MsgID
+
+	// Bob receives it live over WS.
+	gev := waitForEvent(t, bob.events, EventGroupMessage, 15*time.Second)
+	if gev.GroupID != gid || gev.Body != "всем привет" || gev.PeerID != alice.peerID() {
+		t.Fatalf("bob group event: %+v", gev)
+	}
+	for _, p := range []*e2ePeer{alice, bob, charlie} {
+		h := decode[groupHistOut](t, apiGet(t, p.srv, "/api/v1/groups/"+gid+"/history", nil))
+		if len(h.Messages) != 1 || h.Messages[0].Body != "всем привет" ||
+			h.Messages[0].Sender != alice.peerID() {
+			t.Fatalf("%s: history = %+v", p.name, h.Messages)
+		}
+	}
+	if charlie.events != nil {
+		if cgev := waitForEvent(t, charlie.events, EventGroupMessage, 15*time.Second); cgev.MsgID != sentID {
+			t.Fatalf("charlie event: %+v", cgev)
+		}
+	}
+
+	resp = apiPost(t, bob.srv, "/api/v1/groups/"+gid+"/messages", map[string]string{
+		"body": "и тебе",
+	}, groupMsgOut{})
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("bob group send: status %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+	waitCond(t, 15*time.Second, "alice sees bob's reply", func() bool {
+		h := decode[groupHistOut](t, apiGet(t, alice.srv, "/api/v1/groups/"+gid+"/history", nil))
+		return len(h.Messages) == 2 && h.Messages[1].Body == "и тебе" && h.Messages[1].Sender == bob.peerID()
+	})
+
+	// --- offline gossip: Charlie off -> Alice writes -> Alice off -> Charlie on
+	charlieAddr := charlie.node.Addr()
+	if err := charlie.node.Stop(); err != nil {
+		t.Fatalf("stop charlie node: %v", err)
+	}
+	waitCond(t, 15*time.Second, "alice sees charlie offline", func() bool {
+		return !alice.node.IsOnline(charlie.peerID())
+	})
+
+	resp = apiPost(t, alice.srv, "/api/v1/groups/"+gid+"/messages", map[string]string{
+		"body": "сообщение в оффлайн",
+	}, groupMsgOut{})
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("send while charlie offline: status %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+	// Bob is online and gets it directly.
+	waitCond(t, 15*time.Second, "bob sees the offline-phase message", func() bool {
+		h := decode[groupHistOut](t, apiGet(t, bob.srv, "/api/v1/groups/"+gid+"/history", nil))
+		return len(h.Messages) == 3 && h.Messages[2].Body == "сообщение в оффлайн"
+	})
+
+	// Alice goes offline too: the only remaining path to Charlie is gossip
+	// through Bob.
+	aliceAddr := alice.node.Addr()
+	if err := alice.node.Stop(); err != nil {
+		t.Fatalf("stop alice node: %v", err)
+	}
+
+	charlie.node = startNode(t, charlie.id, charlie.db, charlie.msg, charlieAddr,
+		func(string, ...any) {}, charlie.srv.OnPresence)
+	charlie.srv.SetNode(charlie.node)
+	waitCond(t, 20*time.Second, "charlie reconnects to bob", func() bool {
+		return charlie.node.IsOnline(bob.peerID()) && bob.node.IsOnline(charlie.peerID())
+	})
+
+	// The session-start gossip sync must deliver Alice's message to Charlie
+	// through Bob; poll the history until it converges.
+	waitCond(t, 20*time.Second, "charlie receives the message via gossip", func() bool {
+		h := decode[groupHistOut](t, apiGet(t, charlie.srv, "/api/v1/groups/"+gid+"/history", nil))
+		return len(h.Messages) == 3 && h.Messages[2].Body == "сообщение в оффлайн" &&
+			h.Messages[2].Sender == alice.peerID()
+	})
+
+	// --- exclusion with epoch rotation ---------------------------------------
+	// Bring Alice back (her API never stopped; only the P2P node did).
+	alice.node = startNode(t, alice.id, alice.db, alice.msg, aliceAddr,
+		func(string, ...any) {}, alice.srv.OnPresence)
+	alice.srv.SetNode(alice.node)
+	waitCond(t, 20*time.Second, "alice reconnects to bob", func() bool {
+		return alice.node.IsOnline(bob.peerID()) && bob.node.IsOnline(alice.peerID())
+	})
+
+	resp = apiDelete(t, alice.srv, "/api/v1/groups/"+gid+"/members/"+charlie.name, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("remove member: status %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	// Bob adopts the rotated epoch and the pruned membership.
+	waitCond(t, 15*time.Second, "bob sees epoch 1", func() bool {
+		list := decode[groupsListOut](t, apiGet(t, bob.srv, "/api/v1/groups", nil))
+		if len(list.Groups) != 1 {
+			return false
+		}
+		g := list.Groups[0]
+		return g.Epoch == 1 && len(g.Members) == 2
+	})
+
+	// A non-creator cannot remove members (checked through the API).
+	resp = apiDelete(t, bob.srv, "/api/v1/groups/"+gid+"/members/"+alice.name, nil)
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("bob removal: status %d, want 403", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	// New-epoch message: only the remaining member (Bob) receives it.
+	resp = apiPost(t, alice.srv, "/api/v1/groups/"+gid+"/messages", map[string]string{
+		"body": "только для оставшихся",
+	}, groupMsgOut{})
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("epoch-1 send: status %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+	waitCond(t, 15*time.Second, "bob decrypts the epoch-1 message", func() bool {
+		h := decode[groupHistOut](t, apiGet(t, bob.srv, "/api/v1/groups/"+gid+"/history", nil))
+		return len(h.Messages) == 4 && h.Messages[3].Body == "только для оставшихся"
+	})
+
+	// Charlie restarts AGAIN: the fresh session with Bob triggers gossip,
+	// Bob forwards the epoch-1 envelope, but Charlie has no epoch-1 key and
+	// cannot decrypt it — his history must stay at the pre-kick state.
+	if err := charlie.node.Stop(); err != nil {
+		t.Fatalf("stop charlie node again: %v", err)
+	}
+	charlie.node = startNode(t, charlie.id, charlie.db, charlie.msg, charlieAddr,
+		func(string, ...any) {}, charlie.srv.OnPresence)
+	charlie.srv.SetNode(charlie.node)
+	waitCond(t, 20*time.Second, "charlie reconnects after second restart", func() bool {
+		return charlie.node.IsOnline(bob.peerID()) && bob.node.IsOnline(charlie.peerID())
+	})
+	// Give the gossip sync time to run and be rejected.
+	time.Sleep(2 * time.Second)
+	h := decode[groupHistOut](t, apiGet(t, charlie.srv, "/api/v1/groups/"+gid+"/history", nil))
+	if len(h.Messages) != 3 {
+		t.Fatalf("charlie history after kick: %+v (want only the 3 pre-kick messages)", h.Messages)
+	}
+	for _, m := range h.Messages {
+		if m.Body == "только для оставшихся" {
+			t.Fatal("charlie decrypted the epoch-1 message he was excluded from")
+		}
+	}
+}
