@@ -204,4 +204,5 @@ func (k *txSkippedKeys) Delete(dhPub []byte, msgNum uint32) error {
 // scanner abstracts *sql.DB and *sql.Tx for query execution.
 type scanner interface {
 	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
 }

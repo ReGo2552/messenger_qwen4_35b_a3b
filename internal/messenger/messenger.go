@@ -63,6 +63,14 @@ type Observer interface {
 	// OnRead reports that peerID read one of our outbound messages. msgID
 	// is the 16-byte wire id of the message the peer marked as read.
 	OnRead(peerID string, msgID []byte)
+	// OnGroupMessage reports a freshly stored group chat message, whether
+	// it arrived directly from a member or was gossip-synced from a third
+	// party. groupID is the hex-encoded 32-byte group identifier.
+	OnGroupMessage(groupID string, msg Message)
+	// OnGroupMembersChanged reports a group membership change (created,
+	// member added, member removed/excluded). members is the resulting
+	// membership list.
+	OnGroupMembersChanged(groupID string, members []string)
 }
 
 // Messenger is the E2EE messaging engine of one node.
@@ -195,6 +203,14 @@ func (m *Messenger) HandleEnvelope(ctx context.Context, peerID string, envelope 
 		return m.handleTyping(ctx, peerID, env)
 	case TypeReadReceipt:
 		return m.handleReadReceipt(ctx, peerID, env)
+	case TypeGroupControl:
+		return m.handleGroupControl(ctx, peerID, env)
+	case TypeGroupMessage:
+		return m.handleGroupMessage(ctx, peerID, env)
+	case TypeGroupSyncReq:
+		return m.handleGroupSyncReq(ctx, peerID, env)
+	case TypeGroupSyncResp:
+		return m.handleGroupSyncResp(ctx, peerID, env)
 	default:
 		return fmt.Errorf("messenger: unknown envelope type %d", env.Type)
 	}
@@ -501,8 +517,9 @@ func (m *Messenger) handleDeliveryAck(ctx context.Context, peerID string, env En
 	var rowID int64
 	var targetPeer string
 	err = tx.QueryRowContext(ctx,
-		`SELECT o.msg_id, o.target_peer_id FROM outbox o JOIN messages m ON m.id = o.msg_id WHERE m.msg_id = ?`,
-		env.MsgID).Scan(&rowID, &targetPeer)
+		`SELECT o.msg_id, o.target_peer_id FROM outbox o JOIN messages m ON m.id = o.msg_id
+		  WHERE m.msg_id = ? AND o.target_peer_id = ?`,
+		env.MsgID, peerID).Scan(&rowID, &targetPeer)
 	if errors.Is(err, sql.ErrNoRows) {
 		// Already delivered (or never ours): ACKs are idempotent. The
 		// advanced state is still committed above.
@@ -515,7 +532,7 @@ func (m *Messenger) handleDeliveryAck(ctx context.Context, peerID string, env En
 		return fmt.Errorf("messenger: ack lookup: %w", err)
 	}
 
-	if _, err := tx.ExecContext(ctx, `DELETE FROM outbox WHERE msg_id = ?`, rowID); err != nil {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM outbox WHERE msg_id = ? AND target_peer_id = ?`, rowID, peerID); err != nil {
 		return fmt.Errorf("messenger: remove outbox entry: %w", err)
 	}
 	// Guard against regressing an already-read message: a re-sent ACK
@@ -595,6 +612,9 @@ type Message struct {
 	Body   string
 	Status string
 	FromMe bool
+	// Sender is the PeerID attributed to the message; for group history it
+	// distinguishes members. It is empty for legacy direct rows.
+	Sender string
 	// MsgID is the hex-encoded 16-byte wire id, used by clients to
 	// deduplicate their own optimistic copies against WS echoes. It is
 	// empty for legacy rows created before the msg_id column existed.
@@ -664,7 +684,7 @@ func (m *Messenger) History(ctx context.Context, peerID string) ([]Message, erro
 	}
 	rows, err := m.db.QueryContext(ctx,
 		`SELECT body, status, is_from_me, created_at, msg_id FROM messages
-		 WHERE conversation_id = ? ORDER BY id`, convID)
+		 WHERE conversation_id = ? AND kind = 'chat' ORDER BY id`, convID)
 	if err != nil {
 		return nil, fmt.Errorf("messenger: history: %w", err)
 	}

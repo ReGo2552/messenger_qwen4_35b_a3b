@@ -176,6 +176,55 @@ var migrations = []migration{
 			`CREATE INDEX idx_group_envelopes_conversation ON group_envelopes(conversation_id, msg_id)`,
 		},
 	},
+	{
+		Version: 5,
+		Name:    "group_fanout",
+		Up: []string{
+			// kind separates chat rows from group control rows: invites and
+			// key distributions must satisfy the outbox FK (one messages row
+			// per queued envelope) without polluting chat history.
+			`ALTER TABLE messages ADD COLUMN kind TEXT NOT NULL DEFAULT 'chat' CHECK (kind IN ('chat','control'))`,
+			// Group messages fan out to every member, so one messages row can
+			// have several outbox entries (one sealed copy per recipient).
+			// The old schema made outbox.msg_id the primary key, allowing
+			// only one; rebuild with an own row id and a (msg_id, target)
+			// uniqueness constraint. Nothing references outbox, so the rebuild
+			// is safe with foreign keys on.
+			`CREATE TABLE outbox_new (
+				id              INTEGER PRIMARY KEY AUTOINCREMENT,
+				msg_id          INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+				conversation_id INTEGER NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+				target_peer_id  TEXT NOT NULL,
+				envelope_bytes  BLOB NOT NULL,
+				attempts        INTEGER NOT NULL DEFAULT 0,
+				next_retry_at   TIMESTAMP,
+				created_at      TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+				UNIQUE (msg_id, target_peer_id)
+			)`,
+			`INSERT INTO outbox_new (msg_id, conversation_id, target_peer_id, envelope_bytes, attempts, next_retry_at, created_at)
+			 SELECT msg_id, conversation_id, target_peer_id, envelope_bytes, attempts, next_retry_at, created_at
+			   FROM outbox`,
+			`DROP TABLE outbox`,
+			`ALTER TABLE outbox_new RENAME TO outbox`,
+			`CREATE INDEX idx_outbox_next_retry ON outbox(next_retry_at)`,
+		},
+	},
+	{
+		Version: 6,
+		Name:    "inbound_envelope_dedup",
+		Up: []string{
+			// Group message envelopes must be deduplicated by their 1-1 wire
+			// msg id BEFORE opening the ratchet session: a re-delivery of the
+			// same envelope (lost ACK) carries an already-consumed message
+			// number and would fail Open. Direct messages deduplicate via
+			// messages.msg_id, but group messages store the GROUP wire id
+			// there, so the wrapper id needs its own table.
+			`CREATE TABLE inbound_envelopes (
+				wire_msg_id BLOB PRIMARY KEY,
+				created_at  TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+			)`,
+		},
+	},
 }
 
 // Migrate applies all pending migrations in order, each inside its own

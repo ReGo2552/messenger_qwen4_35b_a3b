@@ -168,7 +168,13 @@ func TestMigrationGroupChatsOverLegacyDirect(t *testing.T) {
 	if err != nil {
 		t.Fatalf("AppliedMigrations: %v", err)
 	}
-	if len(versions) != 4 || versions[3] != 4 {
-		t.Fatalf("applied versions = %v, want [1 2 3 4]", versions)
+	want := []int{1, 2, 3, 4, 5, 6}
+	if len(versions) != len(want) {
+		t.Fatalf("applied versions = %v, want %v", versions, want)
+	}
+	for i := range want {
+		if versions[i] != want[i] {
+			t.Fatalf("applied versions = %v, want %v", versions, want)
+		}
 	}
 }

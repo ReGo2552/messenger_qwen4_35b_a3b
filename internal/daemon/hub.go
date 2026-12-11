@@ -24,6 +24,10 @@ const (
 	EventPresence = "presence"
 	// EventContact reports a contact list change (added or verified).
 	EventContact = "contact"
+	// EventGroupMessage is a freshly stored group chat message.
+	EventGroupMessage = "group_message"
+	// EventGroupMembers reports a group membership change.
+	EventGroupMembers = "group_members"
 )
 
 // Event is one JSON object pushed to every connected local client. The
@@ -40,7 +44,11 @@ type Event struct {
 	FromMe   bool   `json:"from_me,omitempty"`
 	Online   bool   `json:"online,omitempty"`
 	Verified bool   `json:"verified,omitempty"`
-	Time     string `json:"time,omitempty"`
+	// GroupID is the hex group identifier of group events.
+	GroupID string `json:"group_id,omitempty"`
+	// Members is the resulting membership list of group membership events.
+	Members []string `json:"members,omitempty"`
+	Time    string   `json:"time,omitempty"`
 }
 
 // hub fans events out to all connected WebSocket clients. Multiple

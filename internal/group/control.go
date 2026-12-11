@@ -32,6 +32,10 @@ var ErrBadControl = errors.New("group: malformed control message")
 type GroupInvite struct {
 	GroupID  GroupID
 	Epoch    uint64
+	// Creator is the authoritative PeerID of the group creator. The member
+	// list is sorted by peer id, so its first entry is NOT necessarily the
+	// creator; invites must carry the creator explicitly.
+	Creator  string
 	Name     string
 	Members  []Member
 	GroupKey []byte // 32 bytes, key of Epoch
@@ -39,15 +43,15 @@ type GroupInvite struct {
 
 // Marshal encodes the invite as
 //
-//	type u8 | group_id 32 | epoch u64 BE | name u16 LE len || bytes |
-//	member_count u16 LE || members... | group_key 32
+//	type u8 | group_id 32 | epoch u64 BE | creator u16 LE len || bytes |
+//	name u16 LE len || bytes | member_count u16 LE || members... | group_key 32
 //
 // where each member is
 //
 //	peer_id u16 LE len || bytes | ed25519_pub 32 | x25519_pub 32 |
 //	addr u16 LE len || bytes
 func (g GroupInvite) Marshal() ([]byte, error) {
-	return marshalControl(TypeGroupInvite, g.Epoch, g.Name, g.Members, g.GroupKey, g.GroupID)
+	return marshalControl(TypeGroupInvite, g.Epoch, g.Creator, g.Name, g.Members, g.GroupKey, g.GroupID)
 }
 
 // ParseInvite decodes and validates a GroupInvite payload.
@@ -72,9 +76,9 @@ type GroupKeyDist struct {
 }
 
 // Marshal encodes the key distribution in the same wire format as
-// GroupInvite (Name is carried empty for key distributions).
+// GroupInvite (creator and name are carried empty for key distributions).
 func (g GroupKeyDist) Marshal() ([]byte, error) {
-	return marshalControl(TypeGroupKeyDist, g.Epoch, "", g.Members, g.GroupKey, g.GroupID)
+	return marshalControl(TypeGroupKeyDist, g.Epoch, "", "", g.Members, g.GroupKey, g.GroupID)
 }
 
 // ParseKeyDist decodes and validates a GroupKeyDist payload.
@@ -92,22 +96,24 @@ func ParseKeyDist(data []byte) (GroupKeyDist, error) {
 }
 
 // marshalControl is the shared encoder of both control messages.
-func marshalControl(typ uint8, epoch uint64, name string, members []Member, groupKey []byte, gid GroupID) ([]byte, error) {
+func marshalControl(typ uint8, epoch uint64, creator, name string, members []Member, groupKey []byte, gid GroupID) ([]byte, error) {
 	if len(groupKey) != KeySize {
 		return nil, ErrInvalidKey
 	}
 	if len(members) == 0 || len(members) > 65535 {
 		return nil, fmt.Errorf("group: control message must carry 1..65535 members")
 	}
-	if len(name) > 65535 {
-		return nil, fmt.Errorf("group: group name too long")
+	if len(name) > 65535 || len(creator) > 65535 {
+		return nil, fmt.Errorf("group: group name or creator too long")
 	}
-	out := make([]byte, 0, 1+GroupIDSize+8+2+len(name)+2)
+	out := make([]byte, 0, 1+GroupIDSize+8+2+len(creator)+2+len(name)+2)
 	out = append(out, typ)
 	out = append(out, gid[:]...)
 	var eb [8]byte
 	binary.BigEndian.PutUint64(eb[:], epoch)
 	out = append(out, eb[:]...)
+	out = appendU16(out, uint16(len(creator)))
+	out = append(out, creator...)
 	out = appendU16(out, uint16(len(name)))
 	out = append(out, name...)
 	out = appendU16(out, uint16(len(members)))
@@ -142,6 +148,16 @@ func parseControl(typ uint8, data []byte) (GroupInvite, error) {
 	off += GroupIDSize
 	g.Epoch = binary.BigEndian.Uint64(data[off : off+8])
 	off += 8
+
+	creatorLen, off, err := readU16(data, off)
+	if err != nil {
+		return GroupInvite{}, err
+	}
+	if len(data) < off+creatorLen {
+		return GroupInvite{}, ErrBadControl
+	}
+	g.Creator = string(data[off : off+creatorLen])
+	off += creatorLen
 
 	nameLen, off, err := readU16(data, off)
 	if err != nil {

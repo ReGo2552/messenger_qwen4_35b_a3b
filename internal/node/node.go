@@ -533,6 +533,11 @@ func (n *Node) sessionStarted(sess *transport.Session) bool {
 			if err := n.cfg.Messenger.Flush(context.Background(), peerID); err != nil {
 				n.cfg.Logger("outbox flush to %s failed: %v", peerID, err)
 			}
+			// Gossip-sync group histories over the fresh session so every
+			// member converges on the full group history (stage 7B).
+			if err := n.cfg.Messenger.SyncWithPeer(context.Background(), peerID); err != nil {
+				n.cfg.Logger("group sync with %s failed: %v", peerID, err)
+			}
 		}()
 	}
 	return true

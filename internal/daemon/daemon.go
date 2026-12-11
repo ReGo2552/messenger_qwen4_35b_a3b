@@ -246,6 +246,30 @@ func (s *Server) OnRead(peerID string, msgID []byte) {
 	})
 }
 
+// OnGroupMessage implements messenger.Observer: group chat messages (direct
+// or gossip-synced) are pushed to connected clients.
+func (s *Server) OnGroupMessage(groupID string, msg messenger.Message) {
+	s.hub.broadcast(Event{
+		Type:    EventGroupMessage,
+		GroupID: groupID,
+		Body:    msg.Body,
+		MsgID:   msg.MsgID,
+		FromMe:  msg.FromMe,
+		Time:    msg.CreatedAt,
+	})
+}
+
+// OnGroupMembersChanged implements messenger.Observer: membership changes
+// are pushed so clients can refresh their group lists.
+func (s *Server) OnGroupMembersChanged(groupID string, members []string) {
+	s.hub.broadcast(Event{
+		Type:    EventGroupMembers,
+		GroupID: groupID,
+		Members: members,
+		Time:    time.Now().UTC().Format(time.RFC3339),
+	})
+}
+
 // OnPresence is wired into node.Config.PresenceChanged so contact
 // online/offline flips are pushed to connected clients.
 func (s *Server) OnPresence(peerID string, online bool) {

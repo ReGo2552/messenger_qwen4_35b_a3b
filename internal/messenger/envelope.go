@@ -50,6 +50,30 @@ const (
 	// the latest inbound message the sender has read, so the receiver can
 	// flip exactly that outbound message to read.
 	TypeReadReceipt uint8 = 0x04
+
+	// TypeGroupControl carries group management material (group invite,
+	// key distribution) sealed under the 1-1 Double Ratchet session with
+	// the recipient. It travels through the outbox and is acknowledged
+	// like a chat message, so an offline member receives the current epoch
+	// key and membership list as soon as it comes back online.
+	TypeGroupControl uint8 = 0x05
+
+	// TypeGroupMessage carries a signed+encrypted group envelope (see
+	// internal/group) sealed under the 1-1 Double Ratchet session with one
+	// recipient. The payload is the group envelope verbatim, so any member
+	// can also forward it later; author authentication travels inside the
+	// group envelope, not in this wrapper.
+	TypeGroupMessage uint8 = 0x06
+
+	// TypeGroupSyncReq starts gossip history synchronization for every
+	// group the two peers share: the payload lists the sender's known
+	// group message ids per group.
+	TypeGroupSyncReq uint8 = 0x07
+
+	// TypeGroupSyncResp answers a sync request with the full envelopes the
+	// requester is missing. Each envelope is verified (author Ed25519
+	// signature, membership, epoch key) before it is stored.
+	TypeGroupSyncResp uint8 = 0x08
 )
 
 // msgIDSize is the size of the wire message identifier.

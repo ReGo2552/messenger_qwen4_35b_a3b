@@ -366,7 +366,7 @@ func TestControlMessagesRoundTrip(t *testing.T) {
 		{PeerID: "bbbb", Ed25519Pub: bytes.Repeat([]byte{2}, 32), X25519Pub: bytes.Repeat([]byte{3}, 32), Addr: ""},
 	}
 
-	inv := GroupInvite{GroupID: gid, Epoch: 3, Name: "команда", Members: members, GroupKey: key}
+	inv := GroupInvite{GroupID: gid, Epoch: 3, Creator: "creator-peer", Name: "команда", Members: members, GroupKey: key}
 	data, err := inv.Marshal()
 	if err != nil {
 		t.Fatalf("invite Marshal: %v", err)
@@ -376,6 +376,7 @@ func TestControlMessagesRoundTrip(t *testing.T) {
 		t.Fatalf("ParseInvite: %v", err)
 	}
 	if parsed.GroupID != gid || parsed.Epoch != 3 || parsed.Name != "команда" ||
+		parsed.Creator != "creator-peer" ||
 		!bytes.Equal(parsed.GroupKey, key) || len(parsed.Members) != 2 ||
 		parsed.Members[0].PeerID != "aaaa" || parsed.Members[1].Addr != "" {
 		t.Fatalf("invite round trip mismatch: %+v", parsed)
