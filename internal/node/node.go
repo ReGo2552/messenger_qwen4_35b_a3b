@@ -274,7 +274,9 @@ func (n *Node) handleInbound(conn net.Conn) {
 	peerID := sess.PeerID()
 	n.cfg.Logger("inbound session from %s (%s) at %s", peerID, n.aliasOf(peerID), sess.RemoteAddr())
 
-	n.sessionStarted(sess)
+	if !n.sessionStarted(sess) {
+		return
+	}
 	n.runSession(sess)
 	n.sessionEnded(sess)
 }
@@ -389,7 +391,10 @@ func (n *Node) supervise(ctx context.Context, c contacts.Contact) {
 		backoff = n.cfg.InitialBackoff
 
 		n.cfg.Logger("contact %s (%s): connected to %s", c.Alias, c.PeerID, sess.RemoteAddr())
-		n.sessionStarted(sess)
+		if !n.sessionStarted(sess) {
+			// The node stopped while the handshake was in flight.
+			return
+		}
 		n.runSession(sess)
 		n.sessionEnded(sess)
 
@@ -483,10 +488,20 @@ func (n *Node) Send(peerID string, envelope []byte) error {
 }
 
 // sessionStarted registers a live session and flips presence to online when
-// this is the first one for the peer.
-func (n *Node) sessionStarted(sess *transport.Session) {
+// this is the first one for the peer. It returns false when the node stopped
+// between the handshake (AcceptNoise/Dial) and registration: Stop has already
+// collected the live sessions under the same lock and is waiting on wg, so a
+// session registered now would never be closed and runSession would block in
+// Recv forever. In that case the session is closed here and the caller must
+// not enter runSession.
+func (n *Node) sessionStarted(sess *transport.Session) bool {
 	peerID := sess.PeerID()
 	n.mu.Lock()
+	if n.stopped {
+		n.mu.Unlock()
+		sess.Close()
+		return false
+	}
 	n.liveSessions[peerID]++
 	n.sessions[peerID] = append(n.sessions[peerID], sess)
 	becameOnline := false
@@ -512,15 +527,15 @@ func (n *Node) sessionStarted(sess *transport.Session) {
 		n.wg.Add(1)
 	}
 	n.mu.Unlock()
-	if stopped {
-		return
+	if !stopped {
+		go func() {
+			defer n.wg.Done()
+			if err := n.cfg.Messenger.Flush(context.Background(), peerID); err != nil {
+				n.cfg.Logger("outbox flush to %s failed: %v", peerID, err)
+			}
+		}()
 	}
-	go func() {
-		defer n.wg.Done()
-		if err := n.cfg.Messenger.Flush(context.Background(), peerID); err != nil {
-			n.cfg.Logger("outbox flush to %s failed: %v", peerID, err)
-		}
-	}()
+	return true
 }
 
 // sessionEnded unregisters a live session and flips presence to offline when

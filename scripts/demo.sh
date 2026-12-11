@@ -56,7 +56,7 @@ stop_daemons() {
 wait_api() { # $1 = UI address, $2 = путь к файлу токена
 	local i
 	for ((i = 1; i <= 50; i++)); do
-		if [ -f "$2" ] && curl -sf -o /dev/null \
+		if [ -f "$2" ] && curl -sf --noproxy '*' -o /dev/null \
 			-H "Authorization: Bearer $(cat "$2")" \
 			"http://$1/api/v1/whoami"; then
 			return 0
@@ -139,7 +139,7 @@ ttok=$(cat "$BOB/daemon.token")
 
 body="hello from demo.sh $(date +%s)"
 log "Дымовой тест: $from -> $tpeer ..."
-curl -sf -X POST -H "Authorization: Bearer $ftok" -H 'Content-Type: application/json' \
+curl -sf --noproxy '*' -X POST -H "Authorization: Bearer $ftok" -H 'Content-Type: application/json' \
 	-d "{\"to\":\"$tpeer\",\"body\":\"$body\"}" \
 	"http://$fui/api/v1/messages" >/dev/null \
 	|| { stop_daemons; die "не удалось отправить сообщение"; }
@@ -147,7 +147,7 @@ curl -sf -X POST -H "Authorization: Bearer $ftok" -H 'Content-Type: application/
 # Ждём доставки и delivered-ACK на стороне отправителя.
 ok=0
 for ((i = 1; i <= 50; i++)); do
-	if curl -sf -H "Authorization: Bearer $ftok" \
+	if curl -sf --noproxy '*' -H "Authorization: Bearer $ftok" \
 		"http://$fui/api/v1/history?peer=$tpeer" | grep -q '"status":"delivered"'; then
 		ok=1
 		break
@@ -157,7 +157,7 @@ done
 [ "$ok" = 1 ] || { stop_daemons; die "сообщение не получило delivered за 10с"; }
 
 # Проверяем, что сообщение видно у получателя.
-curl -sf -H "Authorization: Bearer $ttok" \
+curl -sf --noproxy '*' -H "Authorization: Bearer $ttok" \
 	"http://$tui/api/v1/history?peer=$fpeer" | grep -q "$body" \
 	|| { stop_daemons; die "сообщение не найдено в истории $tpeer"; }
 

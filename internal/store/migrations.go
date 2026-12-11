@@ -12,6 +12,13 @@ type migration struct {
 	Name    string
 	// Up contains the statements applied in one transaction, in order.
 	Up []string
+	// Before runs (outside the migration transaction) right before the Up
+	// statements, After runs right after the transaction is committed or
+	// rolled back. They exist for per-connection PRAGMAs such as
+	// foreign_keys, which is a no-op inside a transaction. After must run
+	// even when Up fails, so the connection state is always restored.
+	Before func(db *sql.DB) error
+	After  func(db *sql.DB) error
 }
 
 // migrations is the ordered list of all schema migrations. New migrations
@@ -104,6 +111,71 @@ var migrations = []migration{
 			`ALTER TABLE messages ADD COLUMN read INTEGER NOT NULL DEFAULT 0`,
 		},
 	},
+	{
+		Version: 4,
+		Name:    "group_chats",
+		// The conversations table carries a CHECK constraint that SQLite
+		// cannot ALTER in place, so widening it from ('direct') to
+		// ('direct','group') requires a table rebuild. Foreign keys are
+		// turned off around the rebuild: dropping the parent table with
+		// FK enforcement on would cascade-delete every member and message
+		// row of existing direct conversations.
+		Before: func(db *sql.DB) error {
+			_, err := db.ExecContext(context.Background(), "PRAGMA foreign_keys=OFF")
+			return err
+		},
+		After: func(db *sql.DB) error {
+			_, err := db.ExecContext(context.Background(), "PRAGMA foreign_keys=ON")
+			return err
+		},
+		Up: []string{
+			// Rebuild conversations with the widened type CHECK, preserving
+			// all existing direct-conversation rows verbatim.
+			`CREATE TABLE conversations_new (
+				id         INTEGER PRIMARY KEY AUTOINCREMENT,
+				type       TEXT NOT NULL CHECK (type IN ('direct','group')),
+				created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+			)`,
+			`INSERT INTO conversations_new (id, type, created_at)
+			 SELECT id, type, created_at FROM conversations`,
+			`DROP TABLE conversations`,
+			`ALTER TABLE conversations_new RENAME TO conversations`,
+			// Group metadata. conversation_members keeps the active members
+			// of a group conversation (peer_id), exactly as for direct chats;
+			// removing a member on exclusion is a plain DELETE there.
+			`CREATE TABLE groups (
+				conversation_id INTEGER PRIMARY KEY REFERENCES conversations(id) ON DELETE CASCADE,
+				group_id        BLOB NOT NULL UNIQUE CHECK (length(group_id) = 32),
+				name            TEXT NOT NULL DEFAULT '',
+				creator_peer_id TEXT NOT NULL,
+				current_epoch   INTEGER NOT NULL DEFAULT 0,
+				created_at      TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+			)`,
+			// Epoch keys: every group key ever used, so late-arriving messages
+			// of an old epoch stay decryptable. After an exclusion the rotated
+			// key is simply never distributed to the removed member.
+			`CREATE TABLE group_keys (
+				conversation_id INTEGER NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+				epoch           INTEGER NOT NULL,
+				key_bytes       BLOB NOT NULL CHECK (length(key_bytes) = 32),
+				created_at      TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+				PRIMARY KEY (conversation_id, epoch)
+			)`,
+			// Raw signed+encrypted envelopes for gossip retransmission (stage
+			// 7B): any member can forward a missed message to another member
+			// verbatim, and the receiver still verifies the author's Ed25519
+			// signature, so a forwarder cannot forge messages.
+			`CREATE TABLE group_envelopes (
+				msg_id         BLOB PRIMARY KEY CHECK (length(msg_id) = 16),
+				conversation_id INTEGER NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+				epoch          INTEGER NOT NULL,
+				sender_peer_id TEXT NOT NULL,
+				envelope_bytes BLOB NOT NULL,
+				created_at     TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+			)`,
+			`CREATE INDEX idx_group_envelopes_conversation ON group_envelopes(conversation_id, msg_id)`,
+		},
+	},
 }
 
 // Migrate applies all pending migrations in order, each inside its own
@@ -129,23 +201,42 @@ func Migrate(db *sql.DB) error {
 			continue
 		}
 
+		if m.Before != nil {
+			if err := m.Before(db); err != nil {
+				return fmt.Errorf("migration %d (%s) before: %w", m.Version, m.Name, err)
+			}
+		}
+
 		tx, err := db.BeginTx(ctx, nil)
 		if err != nil {
+			if m.After != nil {
+				_ = m.After(db)
+			}
 			return fmt.Errorf("begin migration %d: %w", m.Version, err)
+		}
+		fail := func(err error) error {
+			tx.Rollback()
+			if m.After != nil {
+				_ = m.After(db)
+			}
+			return err
 		}
 		for _, stmt := range m.Up {
 			if _, err := tx.ExecContext(ctx, stmt); err != nil {
-				tx.Rollback()
-				return fmt.Errorf("apply migration %d (%s): %w", m.Version, m.Name, err)
+				return fail(fmt.Errorf("apply migration %d (%s): %w", m.Version, m.Name, err))
 			}
 		}
 		if _, err := tx.ExecContext(ctx,
 			`INSERT INTO schema_migrations (version, name) VALUES (?, ?)`, m.Version, m.Name); err != nil {
-			tx.Rollback()
-			return fmt.Errorf("record migration %d: %w", m.Version, err)
+			return fail(fmt.Errorf("record migration %d: %w", m.Version, err))
 		}
 		if err := tx.Commit(); err != nil {
-			return fmt.Errorf("commit migration %d: %w", m.Version, err)
+			return fail(fmt.Errorf("commit migration %d: %w", m.Version, err))
+		}
+		if m.After != nil {
+			if err := m.After(db); err != nil {
+				return fmt.Errorf("migration %d (%s) after: %w", m.Version, m.Name, err)
+			}
 		}
 	}
 	return nil

@@ -154,9 +154,10 @@ func TestBasicCRUDThroughSchema(t *testing.T) {
 		t.Errorf("body = %q, want hello", body)
 	}
 
-	// CHECK constraints must hold.
+	// CHECK constraints must hold. Since stage 7A 'group' is a valid type;
+	// anything else is still rejected.
 	if _, err := db.ExecContext(ctx,
-		`INSERT INTO conversations (type) VALUES ('group')`); err == nil {
+		`INSERT INTO conversations (type) VALUES ('channel')`); err == nil {
 		t.Error("invalid conversation type accepted")
 	}
 	if _, err := db.ExecContext(ctx,
